@@ -367,6 +367,83 @@ def navigate_to_loans(page, logger: logging.Logger) -> bool:
         return False
 
 
+def _safe_dom_structure(page, loan_id: str) -> dict[str, Any]:
+    """Return DOM structure only; never return page text or raw attribute values."""
+    return page.locator(DETAIL_SELECTOR).evaluate(
+        """(panel, selectedId) => {
+            const matchingAttributes = [];
+            const nodes = [];
+            const visit = (node, depth) => {
+                if (!node || node.nodeType !== Node.ELEMENT_NODE || depth > 3) return;
+                const attrNames = Array.from(node.attributes || []).map(a => a.name).sort();
+                for (const attr of Array.from(node.attributes || [])) {
+                    if (attr.value && selectedId && attr.value.includes(selectedId)) {
+                        matchingAttributes.push(attr.name);
+                    }
+                }
+                nodes.push({tag: node.tagName.toLowerCase(), depth, attribute_names: attrNames});
+                for (const child of Array.from(node.children || []).slice(0, 30)) visit(child, depth + 1);
+            };
+            visit(panel, 0);
+            return {
+                panel_tag: panel.tagName.toLowerCase(),
+                panel_attribute_names: Array.from(panel.attributes || []).map(a => a.name).sort(),
+                selected_id_matches_attribute_names: Array.from(new Set(matchingAttributes)).sort(),
+                selected_id_appears_in_visible_text: (panel.innerText || '').includes(selectedId),
+                subtree: nodes.slice(0, 100)
+            };
+        }""",
+        loan_id,
+    )
+
+
+def run_diagnostics() -> int:
+    """Inspect one opened detail panel without exporting or logging account data."""
+    logger = configure_log()
+    start_dedicated_chrome(logger)
+    report: dict[str, Any] = {
+        "captured_at": stamp(),
+        "mode": "structure-only",
+        "sensitive_values_recorded": False,
+    }
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.connect_over_cdp(f"http://{DEBUG_HOST}:{DEBUG_PORT}")
+        if not browser.contexts:
+            raise RuntimeError("Dedicated Chrome started, but no browser context exists.")
+        page = locate_affirm_page(browser.contexts[0])
+        try:
+            page.goto(AFFIRM_URL, wait_until="domcontentloaded", timeout=60000)
+            page.locator(LOAN_TILE_SELECTOR).first.wait_for(timeout=30000)
+            cards = discover_cards(page)
+            if not cards:
+                raise RuntimeError("No visible loan tiles matched the historical selector.")
+            # Clicking a loan tile only opens its read-only detail panel.
+            tile = page.locator(
+                f'button[id="loan-{cards[0]["loan_id"]}"][data-testid^="loan-tile__"]'
+            )
+            tile.click()
+            panel = page.locator(DETAIL_SELECTOR)
+            panel.wait_for(state="visible", timeout=20000)
+            report["tile_count"] = len(cards)
+            report["tile_attribute_names"] = page.locator(
+                f'button[id="loan-{cards[0]["loan_id"]}"][data-testid^="loan-tile__"]'
+            ).evaluate("(e) => Array.from(e.attributes).map(a => a.name).sort()")
+            report["detail_panel"] = _safe_dom_structure(page, cards[0]["loan_id"])
+            report["result"] = "panel-opened"
+        except Exception as exc:
+            # Error class only: exception messages can contain URLs or page data.
+            report["result"] = "diagnostic-failed"
+            report["error_type"] = type(exc).__name__
+    DIAGNOSTICS_DIR.mkdir(parents=True, exist_ok=True)
+    output = DIAGNOSTICS_DIR / f"structure_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"Structure-only diagnostic saved to: {output}")
+    print(json.dumps({k: v for k, v in report.items() if k != "detail_panel"}, indent=2))
+    if "detail_panel" in report:
+        print(json.dumps(report["detail_panel"], indent=2))
+    return 0 if report.get("result") == "panel-opened" else 2
+
+
 def run(resume: bool = False) -> int:
     logger = configure_log()
     checkpoint = ROOT / "affirm_checkpoint.json"
@@ -495,6 +572,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Read-only Affirm loan exporter")
     parser.add_argument("--resume", action="store_true", help="resume from affirm_checkpoint.json")
     parser.add_argument(
+        "--diagnose", action="store_true",
+        help="open the first loan detail and save a structure-only DOM report; no exports",
+    )
+    parser.add_argument(
         "--offline-parse", metavar="FILE",
         help="parse a saved plain-text detail fixture without opening Chrome",
     )
@@ -507,6 +588,8 @@ def main() -> None:
         )
         print(json.dumps({"loan": loan, "payment_count": len(payments)}, indent=2))
         return
+    if args.diagnose:
+        raise SystemExit(run_diagnostics())
     raise SystemExit(run(resume=args.resume))
 
 
