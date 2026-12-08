@@ -342,10 +342,16 @@ def field_label_evidence(text: str) -> list[dict[str, Any]]:
 
 
 def parse_detail(
-    loan_id: str, card: dict[str, str], text: str, extracted_at: str
+    loan_id: str, card: dict[str, str], text: str, extracted_at: str,
+    schedule_text: str | None = None,
 ) -> tuple[dict[str, str], list[dict[str, str]]]:
+    """Parse loan attributes from detail text and events from the schedule tab."""
     lines = [clean(line) for line in text.splitlines() if clean(line)]
     compact = clean(text)
+    schedule_lines = [
+        clean(line) for line in (schedule_text if schedule_text is not None else text).splitlines()
+        if clean(line)
+    ]
 
     def capture(pattern: str) -> str:
         match = re.search(pattern, compact, re.I)
@@ -538,6 +544,26 @@ def wait_for_matching_detail(page, loan_id: str, timeout_ms: int = 15000):
     )
 
 
+def read_detail_tabs(page, detail) -> tuple[str, str]:
+    """Read the Details and Schedule tabs only; never open payment controls."""
+    details_tab = page.locator("#details-tab")
+    schedule_tab = page.locator("#schedule-tab")
+    details_tab.wait_for(state="visible", timeout=10000)
+    details_tab.click()
+    page.wait_for_function(
+        "() => document.querySelector('#details-tab')?.getAttribute('aria-selected') === 'true'",
+        timeout=10000,
+    )
+    details_text = detail.inner_text()
+    schedule_tab.click()
+    page.wait_for_function(
+        "() => document.querySelector('#schedule-tab')?.getAttribute('aria-selected') === 'true'",
+        timeout=10000,
+    )
+    schedule_text = detail.inner_text()
+    return details_text, schedule_text
+
+
 def navigate_to_loans(page, logger: logging.Logger) -> bool:
     """Best-effort return to the loan list without masking the original result."""
     try:
@@ -646,6 +672,13 @@ def run_diagnostics() -> int:
             panel.wait_for(state="visible", timeout=20000)
             report["tile_count"] = len(cards)
             report["selected_tile"] = _safe_tile_structure(page, cards[0]["loan_id"])
+            details_tab = page.locator("#details-tab")
+            details_tab.click()
+            page.wait_for_function(
+                "() => document.querySelector('#details-tab')?.getAttribute('aria-selected') === 'true'",
+                timeout=10000,
+            )
+            report["active_tab"] = "Details"
             report["detail_panel"] = _safe_dom_structure(page, cards[0]["loan_id"])
             report["field_label_evidence"] = field_label_evidence(panel.inner_text())
             report["mode"] = "structure-and-field-labels-only"
@@ -760,8 +793,11 @@ def run(resume: bool = False) -> int:
                 )
                 tile.scroll_into_view_if_needed()
                 tile.click()
-                detail, detail_text = wait_for_matching_detail(page, loan_id)
-                loan, payments = parse_detail(loan_id, card, detail_text, stamp())
+                detail, _initial_detail_text = wait_for_matching_detail(page, loan_id)
+                details_text, schedule_text = read_detail_tabs(page, detail)
+                loan, payments = parse_detail(
+                    loan_id, card, details_text, stamp(), schedule_text=schedule_text
+                )
                 if not loan_is_complete(loan):
                     raise RuntimeError(
                         "Detail panel did not yield required Merchant and RemainingBalance "
