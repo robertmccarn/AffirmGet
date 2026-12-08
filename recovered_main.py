@@ -45,13 +45,21 @@ DIAGNOSTICS_DIR = ROOT / "diagnostics"
 LOAN_FIELDS = [
     "LoanID", "Merchant", "LoanType", "PurchasePrice", "APR",
     "TotalScheduledPayments", "PaymentsRemaining", "PaidToDate",
-    "RemainingBalance", "PayoffAmount", "NextPaymentAmount", "NextPaymentDate",
-    "ExtractionTimestamp",
+    "RemainingBalance", "PayoffAmount", "OutstandingPrincipal",
+    "AccruedInterest", "PayoffFees", "PartialPaymentTreatment",
+    "MinimumPaymentRecalculation", "LoanStatus", "PayoffQuoteStatus",
+    "NextPaymentAmount", "NextPaymentDate", "ExtractionTimestamp",
 ]
 PAYMENT_FIELDS = [
     "PaymentID", "LoanID", "PaymentDate", "Amount", "Status",
     "PaymentType", "ExtractionTimestamp",
 ]
+PAYOFF_QUOTE_FIELDS = [
+    "QuoteSnapshotID", "RunID", "LoanID", "PayoffAmount",
+    "QuoteRetrievedAt", "QuoteStatus", "OutstandingPrincipal",
+    "AccruedInterest", "PayoffFees",
+]
+
 REQUIRED_LOAN_FIELDS = ("Merchant", "RemainingBalance")
 
 
@@ -393,6 +401,13 @@ def parse_detail(
         "PaidToDate": amount(capture(r"Paid to date\s+(\$[\d,]+\.\d{2})")),
         "RemainingBalance": amount(capture(r"Remaining(?:\s+balance)?\s*:?[ \t]*(\$[\d,]+\.\d{2})")),
         "PayoffAmount": amount(payoff_amount),
+        "OutstandingPrincipal": amount(principal),
+        "AccruedInterest": amount(accrued_interest),
+        "PayoffFees": amount(payoff_fees),
+        "PartialPaymentTreatment": partial_treatment,
+        "MinimumPaymentRecalculation": minimum_recalculation,
+        "LoanStatus": loan_status,
+        "PayoffQuoteStatus": "captured" if amount(payoff_amount) else "not_exposed",
         "NextPaymentAmount": card.get("next_amount", ""),
         "NextPaymentDate": card.get("next_date", ""),
         "ExtractionTimestamp": extracted_at,
@@ -461,6 +476,40 @@ def validate(state: RunState) -> dict[str, Any]:
     }
 
 
+def append_payoff_quote_snapshots(state: RunState) -> int:
+    """Append one immutable quote-observation row per loan and run."""
+    path = ROOT / "affirm_payoff_quotes.csv"
+    existing_ids: set[str] = set()
+    if path.exists():
+        with path.open("r", newline="", encoding="utf-8-sig") as handle:
+            for row in csv.DictReader(handle):
+                existing_ids.add(row.get("QuoteSnapshotID", ""))
+    new_rows = []
+    for loan in state.loans:
+        snapshot_id = f"{state.run_id}|{loan.get('LoanID', '')}"
+        if not loan.get("LoanID") or snapshot_id in existing_ids:
+            continue
+        new_rows.append({
+            "QuoteSnapshotID": snapshot_id,
+            "RunID": state.run_id,
+            "LoanID": loan.get("LoanID", ""),
+            "PayoffAmount": loan.get("PayoffAmount", ""),
+            "QuoteRetrievedAt": loan.get("ExtractionTimestamp", ""),
+            "QuoteStatus": loan.get("PayoffQuoteStatus", "not_exposed"),
+            "OutstandingPrincipal": loan.get("OutstandingPrincipal", ""),
+            "AccruedInterest": loan.get("AccruedInterest", ""),
+            "PayoffFees": loan.get("PayoffFees", ""),
+        })
+    if new_rows:
+        write_header = not path.exists() or path.stat().st_size == 0
+        with path.open("a", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.DictWriter(handle, fieldnames=PAYOFF_QUOTE_FIELDS)
+            if write_header:
+                writer.writeheader()
+            writer.writerows(new_rows)
+    return len(new_rows)
+
+
 def export(state: RunState, validation: dict[str, Any]) -> None:
     exports = [
         ("affirm_loans.csv", LOAN_FIELDS, state.loans),
@@ -488,8 +537,26 @@ def export(state: RunState, validation: dict[str, Any]) -> None:
         finally:
             if temporary.exists():
                 temporary.unlink(missing_ok=True)
+    history = [row for row in state.payments if row.get("PaymentType", "").lower() in {"paid", "adjustment"}]
+    scheduled = [row for row in state.payments if row.get("PaymentType", "").lower() == "autopay"]
+    for filename, rows in (("affirm_payment_history.csv", history), ("affirm_scheduled_payments.csv", scheduled)):
+        destination = ROOT / filename
+        temporary = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
+        try:
+            with temporary.open("w", newline="", encoding="utf-8-sig") as handle:
+                writer = csv.DictWriter(handle, fieldnames=PAYMENT_FIELDS)
+                writer.writeheader()
+                writer.writerows(rows)
+            os.replace(temporary, destination)
+        except PermissionError as exc:
+            temporary.unlink(missing_ok=True)
+            raise PermissionError(f"Cannot replace {filename}. Close it in Excel and rerun with --resume.") from exc
+        finally:
+            temporary.unlink(missing_ok=True)
+    quote_snapshots_added = append_payoff_quote_snapshots(state)
     summary = {
         "run_id": state.run_id,
+        "payoff_quote_snapshots_added": quote_snapshots_added,
         "extraction_timestamp": stamp(),
         "loans_discovered": len(state.discovered_ids),
         "discovery": state.discovery,
