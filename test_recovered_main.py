@@ -348,13 +348,18 @@ class PayoffEstimatorTests(unittest.TestCase):
         loan, _ = parse_detail(
             "SYNTHETIC-ESTIMATE",
             {"merchant": "Example Merchant", "next_amount": "", "next_date": ""},
-            "Example Merchant\\nPurchase price $100.00\\nInterest (35.88% APR)\\nTotal of payments $112.00",
+            """Example Merchant
+Purchase price $100.00
+Interest (35.88% APR)
+Total of payments $112.00""",
             "2026-12-08T00:00:00+00:00",
-            schedule_text=(
-                "10 payments left\\nRemaining $102.31\\n"
-                "AutoPay: Dec 11\\n$10.50\\n"
-                "AutoPay: Jan 11, 2027\\n$10.50\\n"
-            ),
+            schedule_text="""10 payments left
+Remaining $102.31
+AutoPay: Dec 11
+$10.50
+AutoPay: Jan 11, 2027
+$10.50
+""",
         )
         self.assertEqual(loan["PayoffAmount"], "")
         self.assertEqual(loan["PayoffQuoteTimestamp"], "")
