@@ -6,6 +6,7 @@ from recovered_main import (
     parse_detail,
     validate,
     wait_for_matching_detail,
+    _route_identifies_loan,
 )
 
 
@@ -85,6 +86,43 @@ $15.37
         self.assertEqual(result["duplicate_loan_ids"], ["SYNTHETIC-LOAN-001"])
         self.assertEqual(result["missing_detail_extractions"], ["SYNTHETIC-LOAN-003"])
         self.assertEqual(result["incomplete_loan_records"], ["SYNTHETIC-LOAN-002"])
+
+    def test_affirm_detail_route_identifies_exact_selected_loan(self):
+        self.assertTrue(_route_identifies_loan(
+            "https://www.affirm.com/u/loans/R0CG-B5FB", "R0CG-B5FB"
+        ))
+        self.assertFalse(_route_identifies_loan(
+            "https://www.affirm.com/u/loans/R0CG-B5FB", "LNGV-23YU"
+        ))
+        self.assertFalse(_route_identifies_loan(
+            "https://www.affirm.com/u/loans", "R0CG-B5FB"
+        ))
+        self.assertFalse(_route_identifies_loan(
+            "https://www.affirm.com/u/other/R0CG-B5FB", "R0CG-B5FB"
+        ))
+
+    def test_detail_identity_can_be_verified_by_current_route(self):
+        class FakeDetail:
+            def wait_for(self, **kwargs):
+                return None
+
+            def get_attribute(self, name):
+                return ""
+
+            def inner_text(self):
+                return "Details for selected loan"
+
+        class FakePage:
+            url = "https://www.affirm.com/u/loans/R0CG-B5FB"
+
+            def locator(self, selector):
+                return FakeDetail()
+
+        detail, text = wait_for_matching_detail(
+            FakePage(), "R0CG-B5FB", timeout_ms=25
+        )
+        self.assertEqual(text, "Details for selected loan")
+        self.assertIsNotNone(detail)
 
     def test_detail_identity_mismatch_is_rejected(self):
         class FakeDetail:
