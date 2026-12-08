@@ -23,6 +23,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from playwright.sync_api import sync_playwright
+from payoff_estimator import estimate_payoff
 
 ROOT = Path(__file__).resolve().parent
 AFFIRM_URL = "https://www.affirm.com/u/loans"
@@ -45,7 +46,10 @@ DIAGNOSTICS_DIR = ROOT / "diagnostics"
 LOAN_FIELDS = [
     "LoanID", "Merchant", "LoanType", "PurchasePrice", "APR",
     "TotalScheduledPayments", "PaymentsRemaining", "PaidToDate",
-    "RemainingBalance", "PayoffAmount", "NextPaymentAmount", "NextPaymentDate",
+    "RemainingBalance", "PayoffAmount", "PayoffQuoteTimestamp",
+    "OutstandingPrincipal", "AccruedInterest", "PayoffAdjustments",
+    "EstimatedPayoffAmount", "EstimatedPayoffValuationDate", "EstimatedPayoffMethod",
+    "EstimatedPayoffConfidence", "NextPaymentAmount", "NextPaymentDate",
     "ExtractionTimestamp",
 ]
 PAYMENT_FIELDS = [
@@ -393,6 +397,14 @@ def parse_detail(
         "PaidToDate": amount(capture(r"Paid to date\s+(\$[\d,]+\.\d{2})")),
         "RemainingBalance": amount(capture(r"Remaining(?:\s+balance)?\s*:?[ \t]*(\$[\d,]+\.\d{2})")),
         "PayoffAmount": amount(payoff_amount),
+        "PayoffQuoteTimestamp": extracted_at if payoff_amount else "",
+        "OutstandingPrincipal": "",
+        "AccruedInterest": "",
+        "PayoffAdjustments": "",
+        "EstimatedPayoffAmount": "",
+        "EstimatedPayoffValuationDate": "",
+        "EstimatedPayoffMethod": "",
+        "EstimatedPayoffConfidence": "",
         "NextPaymentAmount": card.get("next_amount", ""),
         "NextPaymentDate": card.get("next_date", ""),
         "ExtractionTimestamp": extracted_at,
@@ -422,6 +434,17 @@ def parse_detail(
             "PaymentType": payment_type,
             "ExtractionTimestamp": extracted_at,
         })
+    estimate = estimate_payoff(
+        apr_text=loan["APR"],
+        payments=payment_rows,
+        valuation_date=extracted_at,
+    )
+    loan.update({
+        "EstimatedPayoffAmount": estimate["amount"],
+        "EstimatedPayoffValuationDate": estimate["valuation_date"],
+        "EstimatedPayoffMethod": estimate["method"],
+        "EstimatedPayoffConfidence": estimate["confidence"],
+    })
     return loan, payment_rows
 
 
@@ -461,7 +484,27 @@ def validate(state: RunState) -> dict[str, Any]:
     }
 
 
+def refresh_payoff_estimates(state: RunState) -> None:
+    """Recompute estimates from persisted payment rows, including on resume."""
+    payments_by_loan: dict[str, list[dict[str, Any]]] = {}
+    for payment in state.payments:
+        payments_by_loan.setdefault(payment.get("LoanID", ""), []).append(payment)
+    for loan in state.loans:
+        estimate = estimate_payoff(
+            apr_text=loan.get("APR", ""),
+            payments=payments_by_loan.get(loan.get("LoanID", ""), []),
+            valuation_date=stamp(),
+        )
+        loan.update({
+            "EstimatedPayoffAmount": estimate["amount"],
+            "EstimatedPayoffValuationDate": estimate["valuation_date"],
+            "EstimatedPayoffMethod": estimate["method"],
+            "EstimatedPayoffConfidence": estimate["confidence"],
+        })
+
+
 def export(state: RunState, validation: dict[str, Any]) -> None:
+    refresh_payoff_estimates(state)
     exports = [
         ("affirm_loans.csv", LOAN_FIELDS, state.loans),
         ("affirm_payments.csv", PAYMENT_FIELDS, state.payments),
@@ -488,6 +531,47 @@ def export(state: RunState, validation: dict[str, Any]) -> None:
         finally:
             if temporary.exists():
                 temporary.unlink(missing_ok=True)
+    # Append-only estimate history: never replace earlier valuation snapshots.
+    history_path = ROOT / "affirm_payoff_estimates.csv"
+    history_fields = [
+        "RunID", "LoanID", "ValuationTimestamp", "EstimatedPayoffAmount",
+        "EstimatedPayoffValuationDate", "EstimatedPayoffMethod",
+        "EstimatedPayoffConfidence", "APR", "ScheduledRemainingBalance",
+    ]
+    existing_estimates = set()
+    if history_path.exists():
+        try:
+            with history_path.open("r", newline="", encoding="utf-8-sig") as handle:
+                existing_estimates = {
+                    (row.get("RunID", ""), row.get("LoanID", ""))
+                    for row in csv.DictReader(handle)
+                    if row.get("EstimatedPayoffAmount", "")
+                }
+        except (OSError, csv.Error):
+            existing_estimates = set()
+    new_rows = []
+    for loan in state.loans:
+        key = (state.run_id, loan.get("LoanID", ""))
+        if key in existing_estimates:
+            continue
+        new_rows.append({
+            "RunID": state.run_id,
+            "LoanID": loan.get("LoanID", ""),
+            "ValuationTimestamp": stamp(),
+            "EstimatedPayoffAmount": loan.get("EstimatedPayoffAmount", ""),
+            "EstimatedPayoffValuationDate": loan.get("EstimatedPayoffValuationDate", ""),
+            "EstimatedPayoffMethod": loan.get("EstimatedPayoffMethod", ""),
+            "EstimatedPayoffConfidence": loan.get("EstimatedPayoffConfidence", ""),
+            "APR": loan.get("APR", ""),
+            "ScheduledRemainingBalance": loan.get("RemainingBalance", ""),
+        })
+    if new_rows:
+        with history_path.open("a", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.DictWriter(handle, fieldnames=history_fields)
+            if history_path.stat().st_size == 0:
+                writer.writeheader()
+            writer.writerows(new_rows)
+
     summary = {
         "run_id": state.run_id,
         "extraction_timestamp": stamp(),
@@ -856,6 +940,7 @@ def run(resume: bool = False) -> int:
                     save_state(checkpoint, state)
                     break
 
+        refresh_payoff_estimates(state)
         validation = validate(state)
         export(state, validation)
         save_state(checkpoint, state)
