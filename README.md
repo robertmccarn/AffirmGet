@@ -88,10 +88,12 @@ This launches the dedicated Chrome profile, progressively scrolls the loan
 list to its end, and opens the first discovered loan tile. The report includes
 the initially rendered tile count, unique loan count found across the traversal,
 number of scroll steps, scroll-container type, and whether a stable list end was
-reached. It also records a limited DOM structure report under `diagnostics/`.
-Structural values are allow-listed; loan-ID-shaped values are redacted. It does
-not save page text, merchant names, balances, payment details, screenshots, or
-full HTML, and it does not create or overwrite loan/payment exports. The
+reached. It also records a limited DOM structure report and an allow-listed
+field-label inventory under `diagnostics/`. Structural values are allow-listed;
+loan-ID-shaped values are redacted. Field evidence contains only field names and
+currency/percentage/numeric-presence flags—not the actual values or raw detail
+text. It does not save merchant names, balances, payment details, screenshots,
+or full HTML, and it does not create or overwrite loan/payment exports. The
 diagnostic interacts only with the read-only loan detail view; it does not open
 payment or account-setting controls.
 
