@@ -35,8 +35,8 @@ CHROME_EXE = Path(os.environ.get(
     r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 )).expanduser()
 
-# This is the historical selector contract. It is intentionally not broadened
-# automatically: a changed page should produce diagnostics, not false matches.
+# Historical selector contract. Do not broaden automatically: changed markup
+# should produce diagnostics, not false matches.
 LOAN_TILE_SELECTOR = 'button[id^="loan-"][data-testid^="loan-tile__"]'
 DETAIL_SELECTOR = "#loan-details"
 DIAGNOSTICS_DIR = ROOT / "diagnostics"
@@ -51,6 +51,7 @@ PAYMENT_FIELDS = [
     "PaymentID", "LoanID", "PaymentDate", "Amount", "Status",
     "PaymentType", "ExtractionTimestamp",
 ]
+REQUIRED_LOAN_FIELDS = ("Merchant", "RemainingBalance")
 
 
 @dataclass
@@ -149,18 +150,12 @@ def write_diagnostics(page, reason: str, logger: logging.Logger) -> Path:
     folder = DIAGNOSTICS_DIR / f"{tag}_{re.sub(r'[^a-zA-Z0-9_-]', '_', reason)[:32]}"
     folder.mkdir(parents=True, exist_ok=True)
 
-    metadata = {
-        "captured_at": stamp(),
-        "reason": reason,
-        "url": page.url,
-    }
+    metadata = {"captured_at": stamp(), "reason": reason, "url": page.url}
     try:
         metadata["title"] = page.title()
     except Exception as exc:
         metadata["title_error"] = str(exc)
     try:
-        # Keep only a short text sample in the metadata. Full HTML and screenshots
-        # are account-sensitive and remain local under the ignored diagnostics dir.
         metadata["visible_text_sample"] = clean(page.locator("body").inner_text())[:1200]
     except Exception as exc:
         metadata["visible_text_error"] = str(exc)
@@ -182,14 +177,10 @@ def write_diagnostics(page, reason: str, logger: logging.Logger) -> Path:
                 disabled: !!e.disabled
             }))"""
         )
-        (folder / "buttons.json").write_text(
-            json.dumps(elements, indent=2), encoding="utf-8"
-        )
+        (folder / "buttons.json").write_text(json.dumps(elements, indent=2), encoding="utf-8")
     except Exception as exc:
         metadata["button_inventory_error"] = str(exc)
-    (folder / "metadata.json").write_text(
-        json.dumps(metadata, indent=2), encoding="utf-8"
-    )
+    (folder / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     logger.error(
         "Diagnostics saved to %s. These files may contain private financial "
         "information; do not commit or share them without reviewing/redacting.",
@@ -272,18 +263,23 @@ def parse_detail(
             payment_amount = amount(candidate)
             if payment_amount:
                 break
-        status = "Scheduled" if payment_type.lower() == "autopay" else payment_type
+        # Preserve the displayed event classification; do not infer scheduled status.
         payment_id = f"{loan_id}|{payment_type}|{payment_date}|{payment_amount}"
         payment_rows.append({
             "PaymentID": payment_id,
             "LoanID": loan_id,
             "PaymentDate": payment_date,
             "Amount": payment_amount,
-            "Status": status,
+            "Status": payment_type,
             "PaymentType": payment_type,
             "ExtractionTimestamp": extracted_at,
         })
     return loan, payment_rows
+
+
+def loan_is_complete(row: dict[str, Any]) -> bool:
+    """A checkpoint row is complete only when key identity/balance data exists."""
+    return bool(row.get("LoanID") and all(clean(str(row.get(key, ""))) for key in REQUIRED_LOAN_FIELDS))
 
 
 def save_state(path: Path, state: RunState) -> None:
@@ -291,20 +287,24 @@ def save_state(path: Path, state: RunState) -> None:
 
 
 def validate(state: RunState) -> dict[str, Any]:
-    loan_ids = [row["LoanID"] for row in state.loans]
-    payment_ids = [row["PaymentID"] for row in state.payments]
+    loan_ids = [row.get("LoanID", "") for row in state.loans]
+    payment_ids = [row.get("PaymentID", "") for row in state.payments]
+    incomplete = [
+        row.get("LoanID", "")
+        for row in state.loans
+        if not loan_is_complete(row)
+    ]
     return {
-        "duplicate_loan_ids": sorted({x for x in loan_ids if loan_ids.count(x) > 1}),
-        "duplicate_payment_ids": sorted({x for x in payment_ids if payment_ids.count(x) > 1}),
+        "duplicate_loan_ids": sorted({x for x in loan_ids if x and loan_ids.count(x) > 1}),
+        "duplicate_payment_ids": sorted({x for x in payment_ids if x and payment_ids.count(x) > 1}),
         "missing_detail_extractions": sorted(set(state.discovered_ids) - set(loan_ids)),
+        "incomplete_loan_records": sorted(x for x in incomplete if x),
         "loans_without_ids": sum(not x for x in loan_ids),
-        "payments_without_amount": sum(not row["Amount"] for row in state.payments),
+        "payments_without_amount": sum(not row.get("Amount") for row in state.payments),
     }
 
 
 def export(state: RunState, validation: dict[str, Any]) -> None:
-    # Preserve every row. Validation reports duplicates rather than silently
-    # hiding them through dict-based de-duplication.
     exports = [
         ("affirm_loans.csv", LOAN_FIELDS, state.loans),
         ("affirm_payments.csv", PAYMENT_FIELDS, state.payments),
@@ -324,14 +324,57 @@ def export(state: RunState, validation: dict[str, Any]) -> None:
         "warnings": state.warnings,
         "validation": validation,
     }
-    (ROOT / "affirm_summary.json").write_text(
-        json.dumps(summary, indent=2), encoding="utf-8"
-    )
+    (ROOT / "affirm_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
 def load_state(path: Path) -> RunState:
     raw = json.loads(path.read_text(encoding="utf-8"))
     return RunState(**raw)
+
+
+def locate_affirm_page(context):
+    """Avoid eager context.new_page() evaluation when an Affirm page already exists."""
+    page = next((candidate for candidate in context.pages if "affirm.com" in candidate.url), None)
+    return page if page is not None else context.new_page()
+
+
+def wait_for_matching_detail(page, loan_id: str, timeout_ms: int = 15000):
+    """Wait until the detail panel is visible and identifies the selected loan.
+
+    Only identity evidence exposed by the existing detail container is used.
+    If the live UI exposes no verifiable identity, stop instead of risking a
+    stale detail panel being assigned to the wrong loan.
+    """
+    detail = page.locator(DETAIL_SELECTOR)
+    detail.wait_for(state="visible", timeout=timeout_ms)
+    deadline = time.monotonic() + timeout_ms / 1000
+    while time.monotonic() < deadline:
+        panel_id = detail.get_attribute("data-loan-id") or ""
+        panel_label = detail.get_attribute("aria-label") or ""
+        panel_text = detail.inner_text()
+        identity_matches = (
+            panel_id == loan_id
+            or loan_id in panel_label
+            or loan_id in panel_text
+        )
+        if identity_matches:
+            return detail, panel_text
+        time.sleep(0.25)
+    raise RuntimeError(
+        "The detail panel became visible but did not expose the selected loan ID. "
+        "Refusing to associate potentially stale detail content with this loan."
+    )
+
+
+def navigate_to_loans(page, logger: logging.Logger) -> bool:
+    """Best-effort return to the loan list without masking the original result."""
+    try:
+        page.goto(AFFIRM_URL, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(1000)
+        return True
+    except Exception:
+        logger.exception("Could not return to the loan list after processing a tile.")
+        return False
 
 
 def run(resume: bool = False) -> int:
@@ -341,23 +384,15 @@ def run(resume: bool = False) -> int:
         state = load_state(checkpoint)
         logger.info("Resuming run %s", state.run_id)
     else:
-        state = RunState(
-            run_id=datetime.now().strftime("%Y%m%dT%H%M%S"),
-            started_at=stamp(),
-        )
+        state = RunState(run_id=datetime.now().strftime("%Y%m%dT%H%M%S"), started_at=stamp())
 
     start_dedicated_chrome(logger)
     with sync_playwright() as playwright:
-        browser = playwright.chromium.connect_over_cdp(
-            f"http://{DEBUG_HOST}:{DEBUG_PORT}"
-        )
+        browser = playwright.chromium.connect_over_cdp(f"http://{DEBUG_HOST}:{DEBUG_PORT}")
         if not browser.contexts:
             raise RuntimeError("Dedicated Chrome started, but no browser context exists.")
         context = browser.contexts[0]
-        page = next(
-            (candidate for candidate in context.pages if "affirm.com" in candidate.url),
-            context.new_page(),
-        )
+        page = locate_affirm_page(context)
         page.goto(AFFIRM_URL, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(2500)
 
@@ -395,36 +430,66 @@ def run(resume: bool = False) -> int:
             )
 
         state.discovered_ids = [card["loan_id"] for card in cards]
-        completed = {row["LoanID"] for row in state.loans}
+        # A previous row only counts as complete if its required fields exist.
+        # Incomplete rows are removed so a retry cannot create duplicate loan rows.
+        complete_by_id = {
+            row["LoanID"]: row for row in state.loans
+            if loan_is_complete(row)
+        }
+        incomplete_ids = {
+            row.get("LoanID") for row in state.loans
+            if row.get("LoanID") and not loan_is_complete(row)
+        }
+        if incomplete_ids:
+            state.loans = [row for row in state.loans if row.get("LoanID") not in incomplete_ids]
+            state.warnings.append(
+                "Removed incomplete checkpoint loan rows for retry: "
+                + ", ".join(sorted(incomplete_ids))
+            )
+        completed = set(complete_by_id)
+
         for number, card in enumerate(cards, 1):
-            if card["loan_id"] in completed:
+            loan_id = card["loan_id"]
+            if loan_id in completed:
                 continue
+
             try:
-                tile = page.locator(f'button#{card["loan_id"] and "loan-" + card["loan_id"]}')
+                tile = page.locator(LOAN_TILE_SELECTOR).filter(
+                    has=page.locator(f'[id="loan-{loan_id}"]')
+                )
+                # Retain the known historical id for selection; no new selector is guessed.
+                tile = page.locator(f'button[id="loan-{loan_id}"][data-testid^="loan-tile__"]')
                 tile.scroll_into_view_if_needed()
                 tile.click()
-                detail = page.locator(DETAIL_SELECTOR)
-                detail.wait_for(state="visible", timeout=15000)
-                loan, payments = parse_detail(
-                    card["loan_id"], card, detail.inner_text(), stamp()
-                )
+                detail, detail_text = wait_for_matching_detail(page, loan_id)
+                loan, payments = parse_detail(loan_id, card, detail_text, stamp())
+                if not loan_is_complete(loan):
+                    raise RuntimeError(
+                        "Detail panel did not yield required Merchant and RemainingBalance "
+                        "fields; record was not marked complete."
+                    )
                 state.loans.append(loan)
                 state.payments.extend(payments)
-                completed.add(card["loan_id"])
+                completed.add(loan_id)
                 logger.info(
                     "[%s/%s] Extracted loan %s (%s events)",
-                    number, len(cards), card["loan_id"], len(payments),
+                    number, len(cards), loan_id, len(payments),
                 )
             except Exception as exc:
                 state.failures.append({
-                    "loan_id": card["loan_id"],
+                    "loan_id": loan_id,
                     "error": f"{type(exc).__name__}: {exc}",
                 })
-                logger.exception("Failed to extract one loan tile.")
+                logger.exception("Failed to extract loan %s.", loan_id)
             finally:
                 save_state(checkpoint, state)
-                page.goto(AFFIRM_URL, wait_until="domcontentloaded", timeout=60000)
-                page.wait_for_timeout(1000)
+                if not navigate_to_loans(page, logger):
+                    state.warnings.append(
+                        "Could not return to the loan list after processing "
+                        f"loan {loan_id}; stopping to avoid acting on an unknown page."
+                    )
+                    save_state(checkpoint, state)
+                    break
 
         validation = validate(state)
         export(state, validation)
@@ -433,7 +498,7 @@ def run(resume: bool = False) -> int:
             "Run finished: %s loans extracted, %s payment records, %s failures.",
             len(state.loans), len(state.payments), len(state.failures),
         )
-        if state.failures or validation["missing_detail_extractions"]:
+        if state.failures or validation["missing_detail_extractions"] or validation["incomplete_loan_records"]:
             return 2
         return 0
 
