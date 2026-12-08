@@ -64,6 +64,7 @@ class RunState:
     payments: list[dict[str, Any]] = field(default_factory=list)
     failures: list[dict[str, str]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    discovery: dict[str, Any] = field(default_factory=dict)
 
 
 def stamp() -> str:
@@ -190,31 +191,120 @@ def write_diagnostics(page, reason: str, logger: logging.Logger) -> Path:
     return folder
 
 
-def discover_cards(page) -> list[dict[str, str]]:
-    cards = page.locator(LOAN_TILE_SELECTOR)
-    records: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for index in range(cards.count()):
-        card = cards.nth(index)
-        if not card.is_visible():
-            continue
-        element_id = card.get_attribute("id") or ""
-        loan_id = element_id.removeprefix("loan-")
-        if not loan_id or loan_id in seen:
-            continue
-        seen.add(loan_id)
-        text = card.inner_text()
-        normalized = clean(text)
-        due = re.search(r"(\$[\d,]+\.\d{2})\s+due\s*[·•]\s*([^\n]+)", normalized, re.I)
-        lines = [clean(line) for line in text.splitlines() if clean(line)]
-        records.append({
-            "loan_id": loan_id,
-            "card_text": text,
-            "merchant": lines[0] if lines else "",
-            "next_amount": due.group(1) if due else "",
-            "next_date": due.group(2) if due else "",
+def _scroll_loan_list(page, direction: str = "down") -> dict[str, Any]:
+    """Scroll the loan list's nearest scrollable ancestor, or the document."""
+    return page.evaluate(
+        """({selector, direction}) => {
+            const tile = document.querySelector(selector);
+            if (!tile) return {found: false, at_end: true, top: 0, height: 0, client: 0};
+            let node = tile.parentElement;
+            let scroller = null;
+            while (node && node !== document.body && node !== document.documentElement) {
+                const style = getComputedStyle(node);
+                if (node.scrollHeight > node.clientHeight + 8 &&
+                    /(auto|scroll|overlay)/.test(style.overflowY)) {
+                    scroller = node;
+                    break;
+                }
+                node = node.parentElement;
+            }
+            const target = scroller || document.scrollingElement || document.documentElement;
+            const client = target.clientHeight || window.innerHeight;
+            const height = target.scrollHeight || document.documentElement.scrollHeight;
+            const maxTop = Math.max(0, height - client);
+            const top = target.scrollTop || 0;
+            const next = direction === 'top' ? 0 :
+                Math.min(maxTop, top + Math.max(200, Math.floor(client * 0.72)));
+            target.scrollTo({top: next, behavior: 'instant'});
+            const actualTop = target.scrollTop || 0;
+            return {
+                found: true,
+                kind: scroller ? 'nested' : 'document',
+                top: actualTop,
+                height,
+                client,
+                at_end: actualTop >= maxTop - 4
+            };
+        }""",
+        {"selector": LOAN_TILE_SELECTOR, "direction": direction},
+    )
+
+
+def discover_cards(
+    page, report: dict[str, Any] | None = None, max_scroll_steps: int = 250
+) -> list[dict[str, str]]:
+    """Discover loan tiles while progressively traversing the list to its end."""
+    records_by_id: dict[str, dict[str, str]] = {}
+    scroll_steps = 0
+    stable_bottom_passes = 0
+    initial_count = 0
+
+    def collect_visible_dom_tiles() -> int:
+        nonlocal initial_count
+        cards = page.locator(LOAN_TILE_SELECTOR)
+        count = cards.count()
+        if scroll_steps == 0:
+            initial_count = count
+        for index in range(count):
+            card = cards.nth(index)
+            if not card.is_visible():
+                continue
+            element_id = card.get_attribute("id") or ""
+            loan_id = element_id.removeprefix("loan-")
+            if not loan_id or loan_id in records_by_id:
+                continue
+            text = card.inner_text()
+            normalized = clean(text)
+            due = re.search(
+                r"(\$[\d,]+\.\d{2})\s+due\s*[·•]\s*([^\n]+)",
+                normalized, re.I,
+            )
+            lines = [clean(line) for line in text.splitlines() if clean(line)]
+            records_by_id[loan_id] = {
+                "loan_id": loan_id,
+                "card_text": text,
+                "merchant": lines[0] if lines else "",
+                "next_amount": due.group(1) if due else "",
+                "next_date": due.group(2) if due else "",
+            }
+        return len(records_by_id)
+
+    collect_visible_dom_tiles()
+    last_scroll: dict[str, Any] = {}
+    reached_end = False
+    for _ in range(max_scroll_steps):
+        before = len(records_by_id)
+        last_scroll = _scroll_loan_list(page, "down")
+        scroll_steps += 1
+        page.wait_for_timeout(180)
+        after = collect_visible_dom_tiles()
+        if last_scroll.get("at_end") and after == before:
+            stable_bottom_passes += 1
+        else:
+            stable_bottom_passes = 0
+        if stable_bottom_passes >= 3:
+            reached_end = True
+            break
+
+    # Restore the list to its initial position before tile-by-tile extraction.
+    _scroll_loan_list(page, "top")
+    page.wait_for_timeout(150)
+    if report is not None:
+        report.update({
+            "initial_dom_tile_count": initial_count,
+            "unique_loan_count": len(records_by_id),
+            "scroll_steps": scroll_steps,
+            "reached_list_end": reached_end,
+            "scroll_container": last_scroll.get("kind", "unknown"),
+            "discovery_complete": reached_end,
         })
-    return records
+    if not reached_end:
+        raise RuntimeError(
+            "Loan-list discovery did not reach a stable end within the scroll "
+            f"limit ({max_scroll_steps} steps); found {len(records_by_id)} unique tiles. "
+            "Refusing to export a potentially incomplete account inventory."
+        )
+    return list(records_by_id.values())
 
 
 def parse_detail(
@@ -319,6 +409,7 @@ def export(state: RunState, validation: dict[str, Any]) -> None:
         "run_id": state.run_id,
         "extraction_timestamp": stamp(),
         "loans_discovered": len(state.discovered_ids),
+        "discovery": state.discovery,
         "loans_extracted": len(state.loans),
         "payment_records": len(state.payments),
         "failures": len(state.failures),
@@ -466,7 +557,9 @@ def run_diagnostics() -> int:
         try:
             page.goto(AFFIRM_URL, wait_until="domcontentloaded", timeout=60000)
             page.locator(LOAN_TILE_SELECTOR).first.wait_for(timeout=30000)
-            cards = discover_cards(page)
+            discovery = {}
+            cards = discover_cards(page, report=discovery)
+            report["discovery"] = discovery
             if not cards:
                 raise RuntimeError("No visible loan tiles matched the historical selector.")
             # Clicking a loan tile only opens its read-only detail panel.
@@ -538,7 +631,9 @@ def run(resume: bool = False) -> int:
                 f"at {folder}, then update the selector based on the captured DOM."
             ) from exc
 
-        cards = discover_cards(page)
+        discovery = {}
+        cards = discover_cards(page, report=discovery)
+        state.discovery = discovery
         if not cards:
             folder = write_diagnostics(page, "zero_visible_loan_tiles", logger)
             raise RuntimeError(
@@ -636,7 +731,9 @@ def run(resume: bool = False) -> int:
             "Run finished: %s loans extracted, %s payment records, %s failures.",
             len(state.loans), len(state.payments), len(state.failures),
         )
-        if state.failures or validation["missing_detail_extractions"] or validation["incomplete_loan_records"]:
+        if (state.failures or validation["missing_detail_extractions"]
+                or validation["incomplete_loan_records"]
+                or not state.discovery.get("discovery_complete", False)):
             return 2
         return 0
 
