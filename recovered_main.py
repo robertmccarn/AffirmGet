@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from playwright.sync_api import sync_playwright
 
@@ -338,20 +339,36 @@ def locate_affirm_page(context):
     return page if page is not None else context.new_page()
 
 
+def _route_identifies_loan(url: str, loan_id: str) -> bool:
+    """Affirm's current loan-detail route ends in the selected loan identifier."""
+    try:
+        segments = [
+            unquote(segment) for segment in urlsplit(url).path.rstrip("/").split("/")
+            if segment
+        ]
+    except ValueError:
+        return False
+    return len(segments) >= 3 and segments[-3:-1] == ["loans", loan_id] or (
+        len(segments) >= 1 and segments[-1] == loan_id
+    )
+
+
 def wait_for_matching_detail(page, loan_id: str, timeout_ms: int = 15000):
-    """Wait until the visible detail panel identifies the selected loan."""
+    """Wait until URL or panel metadata identifies the selected loan."""
     detail = page.locator(DETAIL_SELECTOR)
     detail.wait_for(state="visible", timeout=timeout_ms)
     deadline = time.monotonic() + timeout_ms / 1000
     while time.monotonic() < deadline:
+        panel_text = detail.inner_text()
+        if _route_identifies_loan(page.url, loan_id):
+            return detail, panel_text
         panel_id = detail.get_attribute("data-loan-id") or ""
         panel_label = detail.get_attribute("aria-label") or ""
-        panel_text = detail.inner_text()
         if panel_id == loan_id or loan_id in panel_label or loan_id in panel_text:
             return detail, panel_text
         time.sleep(0.25)
     raise RuntimeError(
-        "The detail panel became visible but did not expose the selected loan ID. "
+        "The visible detail panel and current URL did not identify the selected loan. "
         "Refusing to associate potentially stale detail content with this loan."
     )
 
