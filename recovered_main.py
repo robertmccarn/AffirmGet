@@ -358,7 +358,8 @@ def wait_for_matching_detail(page, loan_id: str, timeout_ms: int = 15000):
     deadline = time.monotonic() + timeout_ms / 1000
     while time.monotonic() < deadline:
         panel_text = detail.inner_text()
-        if _route_identifies_loan(page.url, loan_id):
+        current_url = getattr(page, "url", "")
+        if _route_identifies_loan(current_url, loan_id):
             return detail, panel_text
         panel_id = detail.get_attribute("data-loan-id") or ""
         panel_label = detail.get_attribute("aria-label") or ""
