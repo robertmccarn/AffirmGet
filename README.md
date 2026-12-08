@@ -84,14 +84,19 @@ structure-only diagnostic instead:
 py main.py --diagnose
 ```
 
-This launches the dedicated Chrome profile, opens the first visible loan tile,
-and records a limited DOM structure report under `diagnostics/`. It records
-element/tag names, allow-listed structural attributes (element IDs, test IDs,
-roles, and class tokens), and boolean identity-match evidence. Loan-ID-shaped
-values are redacted. It does not save page text, merchant names, balances,
-payment details, screenshots, or full HTML, and it does not create or overwrite
-loan/payment exports. The diagnostic still interacts only with the read-only loan detail
-view; it does not open payment or account-setting controls.
+This launches the dedicated Chrome profile, progressively scrolls the loan
+list to its end, and opens the first discovered loan tile. The report includes
+the initially rendered tile count, unique loan count found across the traversal,
+number of scroll steps, scroll-container type, and whether a stable list end was
+reached. It also records a limited DOM structure report under `diagnostics/`.
+Structural values are allow-listed; loan-ID-shaped values are redacted. It does
+not save page text, merchant names, balances, payment details, screenshots, or
+full HTML, and it does not create or overwrite loan/payment exports. The
+diagnostic interacts only with the read-only loan detail view; it does not open
+payment or account-setting controls.
+
+The normal exporter uses the same full-list discovery pass. It refuses to claim
+a successful run if the scroll traversal cannot establish a stable end.
 
 Use `--resume` only for the checkpoint you intend to continue. To start a fresh
 run, remove the local `affirm_checkpoint.json` first.
