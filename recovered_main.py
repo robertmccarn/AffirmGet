@@ -339,12 +339,7 @@ def locate_affirm_page(context):
 
 
 def wait_for_matching_detail(page, loan_id: str, timeout_ms: int = 15000):
-    """Wait until the detail panel is visible and identifies the selected loan.
-
-    Only identity evidence exposed by the existing detail container is used.
-    If the live UI exposes no verifiable identity, stop instead of risking a
-    stale detail panel being assigned to the wrong loan.
-    """
+    """Wait until the visible detail panel identifies the selected loan."""
     detail = page.locator(DETAIL_SELECTOR)
     detail.wait_for(state="visible", timeout=timeout_ms)
     deadline = time.monotonic() + timeout_ms / 1000
@@ -352,12 +347,7 @@ def wait_for_matching_detail(page, loan_id: str, timeout_ms: int = 15000):
         panel_id = detail.get_attribute("data-loan-id") or ""
         panel_label = detail.get_attribute("aria-label") or ""
         panel_text = detail.inner_text()
-        identity_matches = (
-            panel_id == loan_id
-            or loan_id in panel_label
-            or loan_id in panel_text
-        )
-        if identity_matches:
+        if panel_id == loan_id or loan_id in panel_label or loan_id in panel_text:
             return detail, panel_text
         time.sleep(0.25)
     raise RuntimeError(
@@ -430,8 +420,6 @@ def run(resume: bool = False) -> int:
             )
 
         state.discovered_ids = [card["loan_id"] for card in cards]
-        # A previous row only counts as complete if its required fields exist.
-        # Incomplete rows are removed so a retry cannot create duplicate loan rows.
         complete_by_id = {
             row["LoanID"]: row for row in state.loans
             if loan_is_complete(row)
@@ -441,7 +429,10 @@ def run(resume: bool = False) -> int:
             if row.get("LoanID") and not loan_is_complete(row)
         }
         if incomplete_ids:
-            state.loans = [row for row in state.loans if row.get("LoanID") not in incomplete_ids]
+            state.loans = [
+                row for row in state.loans
+                if row.get("LoanID") not in incomplete_ids
+            ]
             state.warnings.append(
                 "Removed incomplete checkpoint loan rows for retry: "
                 + ", ".join(sorted(incomplete_ids))
@@ -452,13 +443,10 @@ def run(resume: bool = False) -> int:
             loan_id = card["loan_id"]
             if loan_id in completed:
                 continue
-
             try:
-                tile = page.locator(LOAN_TILE_SELECTOR).filter(
-                    has=page.locator(f'[id="loan-{loan_id}"]')
+                tile = page.locator(
+                    f'button[id="loan-{loan_id}"][data-testid^="loan-tile__"]'
                 )
-                # Retain the known historical id for selection; no new selector is guessed.
-                tile = page.locator(f'button[id="loan-{loan_id}"][data-testid^="loan-tile__"]')
                 tile.scroll_into_view_if_needed()
                 tile.click()
                 detail, detail_text = wait_for_matching_detail(page, loan_id)
@@ -486,7 +474,7 @@ def run(resume: bool = False) -> int:
                 if not navigate_to_loans(page, logger):
                     state.warnings.append(
                         "Could not return to the loan list after processing "
-                        f"loan {loan_id}; stopping to avoid acting on an unknown page."
+                        f"loan {loan_id}; stopped to avoid acting on an unknown page."
                     )
                     save_state(checkpoint, state)
                     break
