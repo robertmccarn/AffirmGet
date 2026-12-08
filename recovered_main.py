@@ -691,9 +691,15 @@ def run_diagnostics() -> int:
             )
             report["schedule_tab_label_evidence"] = field_label_evidence(panel.inner_text())
             report["schedule_tab_structure"] = _safe_dom_structure(page, cards[0]["loan_id"])
-            report["active_tab_after_capture"] = page.locator(
-                '[role="tab"][aria-selected="true"]'
-            ).get_attribute("id")
+            # The page may contain more than one selected tab widget. Read the
+            # specific Schedule tab we just waited on instead of using a
+            # page-wide locator that can trigger Playwright strict-mode errors.
+            report["active_tab_after_capture"] = {
+                "id": schedule_tab.get_attribute("id"),
+                "aria_selected": schedule_tab.get_attribute("aria-selected"),
+            }
+            if report["active_tab_after_capture"]["aria_selected"] != "true":
+                raise RuntimeError("Schedule tab was not selected after capture.")
             report["mode"] = "structure-and-field-labels-only"
             report["result"] = "panel-opened"
         except Exception as exc:
