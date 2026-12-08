@@ -125,6 +125,47 @@ current labels differ from the parser's supported variants:
 py main.py --diagnose
 ```
 
+
+## Estimated payoff model (v3)
+
+The exporter calculates an **indicative estimate**, not an Affirm payoff quote,
+from future AutoPay events visible in the Schedule tab. The calculation discounts
+each positive, future AutoPay amount to the extraction date using the loan APR
+as a nominal annual rate divided by 365:
+
+`PV = sum(payment / (1 + APR / 365) ^ days_until_payment)`
+
+Only events explicitly classified as `AutoPay` are included. Historical
+`Paid`, `Processed`, and `Adjustment` events are excluded from the cash-flow
+sum. The model uses actual displayed payment dates, handles yearless dates by
+assigning the next future occurrence, and rounds the result to cents.
+
+The CSV distinguishes:
+- `PayoffAmount`: actual payoff amount only if explicitly exposed in the
+  read-only detail text; otherwise blank. The scraper does not open payment
+  dialogs.
+- `EstimatedPayoffAmount`: model-derived present value; never substituted into
+  `PayoffAmount`.
+- `EstimatedPayoffDate`, `EstimatedPayoffMethod`, and
+  `EstimatedPayoffConfidence`: valuation date, formula identifier, and the
+  conservative `indicative` label.
+- `OutstandingPrincipal`, `AccruedInterest`, and `PayoffAdjustments`:
+  reserved fields that remain blank unless Affirm exposes those values in the
+  read-only detail view. They are not inferred.
+
+Each run also appends estimates to `affirm_payoff_estimates.csv`. This history
+file is append-only and keyed by `RunID` + `LoanID`; earlier run snapshots are
+not overwritten. Keep it private with the other financial exports.
+
+**Limitations:** this is not a reverse-engineered Affirm payoff formula.
+APR conventions, daily accrual, payment allocation, adjustments, fees, and
+other loan-specific rules may differ. A visible schedule may also omit
+information used by Affirm's payment quote. Treat estimates as ranking inputs
+for scenario analysis, not guaranteed settlement amounts. Actual payoff
+amounts remain blank unless directly observed from a supported read-only
+source. No payment dialog, payment method, AutoPay control, or transaction
+workflow is opened.
+
 ## Safer CSV replacement
 
 CSV exports are written to temporary files first and then replaced into place.
@@ -136,6 +177,7 @@ it for truncation. Close both CSVs and rerun with `--resume`.
 
 - `affirm_loans.csv`
 - `affirm_payments.csv`
+- `affirm_payoff_estimates.csv` (append-only dated estimate history)
 - `affirm_summary.json`
 - `affirm_checkpoint.json`
 - `affirm_run.log`
