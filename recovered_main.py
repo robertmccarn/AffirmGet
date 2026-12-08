@@ -48,7 +48,7 @@ LOAN_FIELDS = [
     "TotalScheduledPayments", "PaymentsRemaining", "PaidToDate",
     "RemainingBalance", "PayoffAmount", "PayoffQuoteTimestamp",
     "OutstandingPrincipal", "AccruedInterest", "PayoffAdjustments",
-    "EstimatedPayoffAmount", "EstimatedPayoffDate", "EstimatedPayoffMethod",
+    "EstimatedPayoffAmount", "EstimatedPayoffValuationDate", "EstimatedPayoffMethod",
     "EstimatedPayoffConfidence", "NextPaymentAmount", "NextPaymentDate",
     "ExtractionTimestamp",
 ]
@@ -402,7 +402,7 @@ def parse_detail(
         "AccruedInterest": "",
         "PayoffAdjustments": "",
         "EstimatedPayoffAmount": "",
-        "EstimatedPayoffDate": "",
+        "EstimatedPayoffValuationDate": "",
         "EstimatedPayoffMethod": "",
         "EstimatedPayoffConfidence": "",
         "NextPaymentAmount": card.get("next_amount", ""),
@@ -441,7 +441,7 @@ def parse_detail(
     )
     loan.update({
         "EstimatedPayoffAmount": estimate["amount"],
-        "EstimatedPayoffDate": estimate["valuation_date"],
+        "EstimatedPayoffValuationDate": estimate["valuation_date"],
         "EstimatedPayoffMethod": estimate["method"],
         "EstimatedPayoffConfidence": estimate["confidence"],
     })
@@ -515,7 +515,7 @@ def export(state: RunState, validation: dict[str, Any]) -> None:
     history_path = ROOT / "affirm_payoff_estimates.csv"
     history_fields = [
         "RunID", "LoanID", "ValuationTimestamp", "EstimatedPayoffAmount",
-        "EstimatedPayoffDate", "EstimatedPayoffMethod",
+        "EstimatedPayoffValuationDate", "EstimatedPayoffMethod",
         "EstimatedPayoffConfidence", "APR", "ScheduledRemainingBalance",
     ]
     existing_keys = set()
@@ -538,7 +538,7 @@ def export(state: RunState, validation: dict[str, Any]) -> None:
             "LoanID": loan.get("LoanID", ""),
             "ValuationTimestamp": loan.get("ExtractionTimestamp", ""),
             "EstimatedPayoffAmount": loan.get("EstimatedPayoffAmount", ""),
-            "EstimatedPayoffDate": loan.get("EstimatedPayoffDate", ""),
+            "EstimatedPayoffValuationDate": loan.get("EstimatedPayoffValuationDate", ""),
             "EstimatedPayoffMethod": loan.get("EstimatedPayoffMethod", ""),
             "EstimatedPayoffConfidence": loan.get("EstimatedPayoffConfidence", ""),
             "APR": loan.get("APR", ""),
