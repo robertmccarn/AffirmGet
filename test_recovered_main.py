@@ -6,6 +6,7 @@ from recovered_main import (
     RunState,
     loan_is_complete,
     parse_detail,
+    refresh_payoff_estimates,
     validate,
     wait_for_matching_detail,
     _route_identifies_loan,
@@ -330,6 +331,45 @@ class PayoffEstimatorTests(unittest.TestCase):
         self.assertEqual(result["confidence"], "indicative")
         self.assertTrue(result["amount"])
         self.assertLess(float(result["amount"]), 21.00)
+
+    def test_resume_refreshes_estimates_from_checkpoint_payments(self):
+        state = RunState(
+            run_id="synthetic-run",
+            started_at="2026-12-08T00:00:00+00:00",
+            loans=[{
+                "LoanID": "SYNTHETIC-RESUME",
+                "APR": "35.88% APR",
+                "RemainingBalance": "$21.00",
+                "PayoffAmount": "",
+                "EstimatedPayoffAmount": "",
+            }],
+            payments=[
+                {
+                    "LoanID": "SYNTHETIC-RESUME",
+                    "PaymentType": "AutoPay",
+                    "PaymentDate": "Dec 11, 2026",
+                    "Amount": "$10.50",
+                },
+                {
+                    "LoanID": "SYNTHETIC-RESUME",
+                    "PaymentType": "AutoPay",
+                    "PaymentDate": "Jan 11, 2027",
+                    "Amount": "$10.50",
+                },
+                {
+                    "LoanID": "SYNTHETIC-RESUME",
+                    "PaymentType": "Paid",
+                    "PaymentDate": "Nov 11, 2026",
+                    "Amount": "-$10.50",
+                },
+            ],
+        )
+        refresh_payoff_estimates(state)
+        loan = state.loans[0]
+        self.assertTrue(loan["EstimatedPayoffAmount"])
+        self.assertEqual(loan["EstimatedPayoffConfidence"], "indicative")
+        self.assertEqual(loan["PayoffAmount"], "")
+        self.assertTrue(loan["EstimatedPayoffValuationDate"])
 
     def test_missing_apr_or_schedule_returns_null_estimate(self):
         missing_rate = estimate_payoff(
