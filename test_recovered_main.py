@@ -1,5 +1,7 @@
 import unittest
 
+from payoff_estimator import estimate_payoff
+
 from recovered_main import (
     RunState,
     loan_is_complete,
@@ -307,6 +309,60 @@ Remaining $140.50
         self.assertNotIn("$140.50", serialized)
         self.assertNotIn("$138.72", serialized)
         self.assertNotIn("29.99", serialized)
+
+
+
+class PayoffEstimatorTests(unittest.TestCase):
+    def test_discounts_only_future_autopay_events_using_actual_dates(self):
+        result = estimate_payoff(
+            "35.88% APR",
+            [
+                {"PaymentType": "Paid", "PaymentDate": "Nov 1", "Amount": "-$10.00"},
+                {"PaymentType": "Adjustment", "PaymentDate": "Nov 2", "Amount": "-$9.69"},
+                {"PaymentType": "AutoPay", "PaymentDate": "Dec 11", "Amount": "$10.50"},
+                {"PaymentType": "AutoPay", "PaymentDate": "Jan 11, 2027", "Amount": "$10.50"},
+            ],
+            "2026-12-08T12:00:00+00:00",
+        )
+        self.assertEqual(result["valuation_date"], "2026-12-08")
+        self.assertEqual(result["future_payment_count"], "2")
+        self.assertEqual(result["method"], "daily_apr_discount_nominal_365")
+        self.assertEqual(result["confidence"], "indicative")
+        self.assertTrue(result["amount"])
+        self.assertLess(float(result["amount"]), 21.00)
+
+    def test_missing_apr_or_schedule_returns_null_estimate(self):
+        missing_rate = estimate_payoff(
+            "", [{"PaymentType": "AutoPay", "PaymentDate": "Dec 11", "Amount": "$10.50"}],
+            "2026-12-08T00:00:00+00:00",
+        )
+        missing_schedule = estimate_payoff(
+            "35.88% APR", [], "2026-12-08T00:00:00+00:00"
+        )
+        self.assertEqual(missing_rate["amount"], "")
+        self.assertEqual(missing_rate["confidence"], "unavailable")
+        self.assertEqual(missing_schedule["amount"], "")
+        self.assertEqual(missing_schedule["future_payment_count"], "0")
+
+    def test_parse_detail_populates_estimate_without_filling_actual_payoff(self):
+        loan, _ = parse_detail(
+            "SYNTHETIC-ESTIMATE",
+            {"merchant": "Example Merchant", "next_amount": "", "next_date": ""},
+            "Example Merchant\\nPurchase price $100.00\\nInterest (35.88% APR)\\nTotal of payments $112.00",
+            "2026-12-08T00:00:00+00:00",
+            schedule_text=(
+                "10 payments left\\nRemaining $102.31\\n"
+                "AutoPay: Dec 11\\n$10.50\\n"
+                "AutoPay: Jan 11, 2027\\n$10.50\\n"
+            ),
+        )
+        self.assertEqual(loan["PayoffAmount"], "")
+        self.assertEqual(loan["PayoffQuoteTimestamp"], "")
+        self.assertTrue(loan["EstimatedPayoffAmount"])
+        self.assertEqual(loan["EstimatedPayoffDate"], "2026-12-08")
+        self.assertEqual(loan["EstimatedPayoffConfidence"], "indicative")
+        self.assertEqual(loan["OutstandingPrincipal"], "")
+        self.assertEqual(loan["AccruedInterest"], "")
 
 
 if __name__ == "__main__":
