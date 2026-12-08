@@ -146,7 +146,7 @@ The CSV distinguishes:
   dialogs.
 - `EstimatedPayoffAmount`: model-derived present value; never substituted into
   `PayoffAmount`.
-- `EstimatedPayoffDate`, `EstimatedPayoffMethod`, and
+- `EstimatedPayoffValuationDate`, `EstimatedPayoffMethod`, and
   `EstimatedPayoffConfidence`: valuation date, formula identifier, and the
   conservative `indicative` label.
 - `OutstandingPrincipal`, `AccruedInterest`, and `PayoffAdjustments`:
