@@ -294,6 +294,39 @@ Remaining $140.50
         self.assertEqual(loan["RemainingBalance"], "$140.50")
         self.assertEqual(loan["PayoffAmount"], "")
 
+    def test_extended_payoff_fields_are_explicit_and_quote_status_is_clear(self):
+        text = """Example Merchant
+Remaining balance $140.50
+Payoff amount $138.72
+Outstanding principal $132.00
+Accrued interest $5.72
+Payoff fees $1.00
+Loan status: Active
+"""
+        loan, _ = parse_detail(
+            "SYNTHETIC-LOAN-EXT",
+            {"merchant": "Example Merchant", "next_amount": "", "next_date": ""},
+            text,
+            "2026-12-08T12:00:00+00:00",
+        )
+        self.assertEqual(loan["PayoffAmount"], "$138.72")
+        self.assertEqual(loan["RemainingBalance"], "$140.50")
+        self.assertEqual(loan["OutstandingPrincipal"], "$132.00")
+        self.assertEqual(loan["AccruedInterest"], "$5.72")
+        self.assertEqual(loan["PayoffFees"], "$1.00")
+        self.assertEqual(loan["LoanStatus"], "Active")
+        self.assertEqual(loan["PayoffQuoteStatus"], "captured")
+
+    def test_missing_payoff_quote_remains_blank_and_is_marked_not_exposed(self):
+        loan, _ = parse_detail(
+            "SYNTHETIC-LOAN-NO-QUOTE",
+            {"merchant": "Example Merchant", "next_amount": "", "next_date": ""},
+            "Example Merchant\\nRemaining balance $140.50",
+            "2026-12-08T12:00:00+00:00",
+        )
+        self.assertEqual(loan["PayoffAmount"], "")
+        self.assertEqual(loan["PayoffQuoteStatus"], "not_exposed")
+
     def test_field_label_evidence_excludes_sensitive_values(self):
         from recovered_main import field_label_evidence
         evidence = field_label_evidence(
