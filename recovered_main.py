@@ -45,7 +45,7 @@ DIAGNOSTICS_DIR = ROOT / "diagnostics"
 LOAN_FIELDS = [
     "LoanID", "Merchant", "LoanType", "PurchasePrice", "APR",
     "TotalScheduledPayments", "PaymentsRemaining", "PaidToDate",
-    "RemainingBalance", "NextPaymentAmount", "NextPaymentDate",
+    "RemainingBalance", "PayoffAmount", "NextPaymentAmount", "NextPaymentDate",
     "ExtractionTimestamp",
 ]
 PAYMENT_FIELDS = [
@@ -307,6 +307,40 @@ def discover_cards(
     return list(records_by_id.values())
 
 
+def _capture_first(text: str, patterns: tuple[str, ...]) -> str:
+    for pattern in patterns:
+        match = re.search(pattern, text, re.I)
+        if match:
+            return match.group(1).strip()
+    return ""
+
+
+def field_label_evidence(text: str) -> list[dict[str, Any]]:
+    """Return field labels and token-presence flags only, never account values."""
+    labels = {
+        "PurchasePrice": r"purchase\s+(?:price|amount)",
+        "APR": r"(?:apr|annual percentage rate|interest rate)",
+        "TotalScheduledPayments": r"total\s+(?:of\s+)?payments|total payment amount",
+        "PaidToDate": r"paid\s+to\s+date",
+        "RemainingBalance": r"remaining(?:\s+balance)?",
+        "PayoffAmount": r"(?:payoff|pay\s*off)(?:\s+(?:amount|quote|balance))?|amount\s+to\s+pay\s*off",
+    }
+    evidence = []
+    for line in (clean(part) for part in text.splitlines()):
+        if not line:
+            continue
+        for field_name, label_pattern in labels.items():
+            if re.search(label_pattern, line, re.I):
+                evidence.append({
+                    "field": field_name,
+                    "has_currency_token": bool(re.search(r"-?\$[\d,]+(?:\.\d{2})?", line)),
+                    "has_percent_token": bool(re.search(r"\d+(?:\.\d+)?\s*%", line)),
+                    "has_numeric_token": bool(re.search(r"\d", line)),
+                })
+                break
+    return evidence
+
+
 def parse_detail(
     loan_id: str, card: dict[str, str], text: str, extracted_at: str
 ) -> tuple[dict[str, str], list[dict[str, str]]]:
@@ -317,6 +351,22 @@ def parse_detail(
         match = re.search(pattern, compact, re.I)
         return match.group(1) if match else ""
 
+    purchase_price = _capture_first(compact, (
+        r"(?:purchase\s+(?:price|amount))\s*:?\s*(\$[\d,]+\.\d{2})",
+        r"(\$[\d,]+\.\d{2})\s*(?:purchase\s+(?:price|amount))",
+    ))
+    apr = _capture_first(compact, (
+        r"([\d]+(?:\.[\d]+)?\s*%\s*(?:APR|annual percentage rate))",
+        r"(?:APR|annual percentage rate|interest rate)\s*:?\s*([\d]+(?:\.[\d]+)?\s*%)",
+    ))
+    total_payments = _capture_first(compact, (
+        r"(?:total\s+(?:of\s+)?payments|total payment amount)\s*:?\s*(\$[\d,]+\.\d{2})",
+        r"(\$[\d,]+\.\d{2})\s*(?:total\s+(?:of\s+)?payments|total payment amount)",
+    ))
+    payoff_amount = _capture_first(compact, (
+        r"(?:payoff|pay\s*off)(?:\s+(?:amount|quote|balance))?\s*:?\s*(\$[\d,]+\.\d{2})",
+        r"amount\s+to\s+pay\s*off\s*:?\s*(\$[\d,]+\.\d{2})",
+    ))
     payments_left = capture(r"(\d+)\s+payments?\s+left")
     merchant = lines[0] if lines else card.get("merchant", "")
     loan_type = next(
@@ -328,14 +378,13 @@ def parse_detail(
         "LoanID": loan_id,
         "Merchant": merchant or card.get("merchant", ""),
         "LoanType": loan_type,
-        "PurchasePrice": amount(capture(r"Purchase price\s+(\$[\d,]+\.\d{2})")),
-        "APR": capture(r"([\d.]+%\s*APR)"),
-        "TotalScheduledPayments": amount(
-            capture(r"Total of payments\s+(\$[\d,]+\.\d{2})")
-        ),
+        "PurchasePrice": amount(purchase_price),
+        "APR": apr,
+        "TotalScheduledPayments": amount(total_payments),
         "PaymentsRemaining": payments_left,
         "PaidToDate": amount(capture(r"Paid to date\s+(\$[\d,]+\.\d{2})")),
-        "RemainingBalance": amount(capture(r"Remaining\s+(\$[\d,]+\.\d{2})")),
+        "RemainingBalance": amount(capture(r"Remaining(?:\s+balance)?\s*:?[ \t]*(\$[\d,]+\.\d{2})")),
+        "PayoffAmount": amount(payoff_amount),
         "NextPaymentAmount": card.get("next_amount", ""),
         "NextPaymentDate": card.get("next_date", ""),
         "ExtractionTimestamp": extracted_at,
@@ -385,7 +434,16 @@ def validate(state: RunState) -> dict[str, Any]:
         for row in state.loans
         if not loan_is_complete(row)
     ]
+    field_coverage = {
+        field_name: {
+            "populated": sum(bool(clean(str(row.get(field_name, "")))) for row in state.loans),
+            "missing": sum(not clean(str(row.get(field_name, ""))) for row in state.loans),
+        }
+        for field_name in LOAN_FIELDS
+        if field_name not in {"LoanID", "ExtractionTimestamp"}
+    }
     return {
+        "field_coverage": field_coverage,
         "duplicate_loan_ids": sorted({x for x in loan_ids if x and loan_ids.count(x) > 1}),
         "duplicate_payment_ids": sorted({x for x in payment_ids if x and payment_ids.count(x) > 1}),
         "missing_detail_extractions": sorted(set(state.discovered_ids) - set(loan_ids)),
@@ -401,10 +459,27 @@ def export(state: RunState, validation: dict[str, Any]) -> None:
         ("affirm_payments.csv", PAYMENT_FIELDS, state.payments),
     ]
     for filename, fields, rows in exports:
-        with (ROOT / filename).open("w", newline="", encoding="utf-8-sig") as handle:
-            writer = csv.DictWriter(handle, fieldnames=fields)
-            writer.writeheader()
-            writer.writerows(rows)
+        destination = ROOT / filename
+        temporary = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
+        try:
+            with temporary.open("w", newline="", encoding="utf-8-sig") as handle:
+                writer = csv.DictWriter(handle, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(rows)
+            os.replace(temporary, destination)
+        except PermissionError as exc:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise PermissionError(
+                f"Cannot replace {destination.name}. Close the CSV in Excel or "
+                "another application, then rerun with --resume. The existing "
+                "export was not opened for truncation."
+            ) from exc
+        finally:
+            if temporary.exists():
+                temporary.unlink(missing_ok=True)
     summary = {
         "run_id": state.run_id,
         "extraction_timestamp": stamp(),
@@ -572,6 +647,8 @@ def run_diagnostics() -> int:
             report["tile_count"] = len(cards)
             report["selected_tile"] = _safe_tile_structure(page, cards[0]["loan_id"])
             report["detail_panel"] = _safe_dom_structure(page, cards[0]["loan_id"])
+            report["field_label_evidence"] = field_label_evidence(panel.inner_text())
+            report["mode"] = "structure-and-field-labels-only"
             report["result"] = "panel-opened"
         except Exception as exc:
             # Error class only: exception messages can contain URLs or page data.
