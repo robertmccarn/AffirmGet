@@ -253,6 +253,34 @@ Payoff amount: $138.72
         self.assertEqual(loan["PayoffAmount"], "$138.72")
         self.assertNotEqual(loan["PayoffAmount"], loan["RemainingBalance"])
 
+    def test_detail_attributes_and_schedule_events_are_read_from_separate_tabs(self):
+        details = """Example Merchant
+Affirm Virtual Card
+Purchase price: $351.48
+Total of payments: $390.00
+"""
+        schedule = """APR 29.99%
+Paid to date $210.98
+Remaining $140.50
+5 payments left
+Paid: Nov 1
+-$30.14
+"""
+        loan, payments = parse_detail(
+            "SYNTHETIC-LOAN-TABS",
+            {"merchant": "Example Merchant", "next_amount": "$30.14", "next_date": "Jan 1"},
+            details,
+            "2026-12-08T00:00:00+00:00",
+            schedule_text=schedule,
+        )
+        self.assertEqual(loan["PurchasePrice"], "$351.48")
+        self.assertEqual(loan["TotalScheduledPayments"], "$390.00")
+        self.assertEqual(loan["APR"], "29.99%")
+        self.assertEqual(loan["RemainingBalance"], "$140.50")
+        self.assertEqual(len(payments), 1)
+        self.assertEqual(payments[0]["PaymentType"], "Paid")
+        self.assertEqual(payments[0]["Amount"], "-$30.14")
+
     def test_detail_parser_does_not_infer_payoff_from_remaining_balance(self):
         text = """Example Merchant
 Remaining $140.50
