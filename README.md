@@ -101,6 +101,35 @@ a successful run if the scroll traversal cannot establish a stable end.
 Use `--resume` only for the checkpoint you intend to continue. To start a fresh
 run, remove the local `affirm_checkpoint.json` first.
 
+## Loan field coverage and payoff distinction
+
+The loan export includes `PayoffAmount` as a separate field. It is populated
+only when the visible detail panel explicitly labels a payoff/early-payoff
+amount. The exporter never derives it from `RemainingBalance`, because a
+displayed balance is not necessarily an early-payoff quote.
+
+The parser recognizes common label variants for purchase price, APR, total
+scheduled payments, remaining balance, and explicit payoff amounts. Actual
+coverage depends on the text Affirm exposes in the signed-in detail panel.
+`affirm_summary.json` includes populated/missing counts for each loan field.
+
+The diagnostic mode also reports an allow-listed field-label inventory.
+It records field names and whether a matching line contains a currency,
+percentage, or numeric token; it does not save merchant names, loan values,
+payment values, or raw detail text. Run it to determine whether Affirm's
+current labels differ from the parser's supported variants:
+
+```powershell
+py main.py --diagnose
+```
+
+## Safer CSV replacement
+
+CSV exports are written to temporary files first and then replaced into place.
+If Excel or another application locks an existing CSV, the exporter reports
+which file must be closed and preserves the previous export instead of opening
+it for truncation. Close both CSVs and rerun with `--resume`.
+
 ## Outputs
 
 - `affirm_loans.csv`
