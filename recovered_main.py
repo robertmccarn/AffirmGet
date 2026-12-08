@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from playwright.sync_api import sync_playwright
 
@@ -63,6 +64,7 @@ class RunState:
     payments: list[dict[str, Any]] = field(default_factory=list)
     failures: list[dict[str, str]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    discovery: dict[str, Any] = field(default_factory=dict)
 
 
 def stamp() -> str:
@@ -189,31 +191,120 @@ def write_diagnostics(page, reason: str, logger: logging.Logger) -> Path:
     return folder
 
 
-def discover_cards(page) -> list[dict[str, str]]:
-    cards = page.locator(LOAN_TILE_SELECTOR)
-    records: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for index in range(cards.count()):
-        card = cards.nth(index)
-        if not card.is_visible():
-            continue
-        element_id = card.get_attribute("id") or ""
-        loan_id = element_id.removeprefix("loan-")
-        if not loan_id or loan_id in seen:
-            continue
-        seen.add(loan_id)
-        text = card.inner_text()
-        normalized = clean(text)
-        due = re.search(r"(\$[\d,]+\.\d{2})\s+due\s*[·•]\s*([^\n]+)", normalized, re.I)
-        lines = [clean(line) for line in text.splitlines() if clean(line)]
-        records.append({
-            "loan_id": loan_id,
-            "card_text": text,
-            "merchant": lines[0] if lines else "",
-            "next_amount": due.group(1) if due else "",
-            "next_date": due.group(2) if due else "",
+def _scroll_loan_list(page, direction: str = "down") -> dict[str, Any]:
+    """Scroll the loan list's nearest scrollable ancestor, or the document."""
+    return page.evaluate(
+        """({selector, direction}) => {
+            const tile = document.querySelector(selector);
+            if (!tile) return {found: false, at_end: true, top: 0, height: 0, client: 0};
+            let node = tile.parentElement;
+            let scroller = null;
+            while (node && node !== document.body && node !== document.documentElement) {
+                const style = getComputedStyle(node);
+                if (node.scrollHeight > node.clientHeight + 8 &&
+                    /(auto|scroll|overlay)/.test(style.overflowY)) {
+                    scroller = node;
+                    break;
+                }
+                node = node.parentElement;
+            }
+            const target = scroller || document.scrollingElement || document.documentElement;
+            const client = target.clientHeight || window.innerHeight;
+            const height = target.scrollHeight || document.documentElement.scrollHeight;
+            const maxTop = Math.max(0, height - client);
+            const top = target.scrollTop || 0;
+            const next = direction === 'top' ? 0 :
+                Math.min(maxTop, top + Math.max(200, Math.floor(client * 0.72)));
+            target.scrollTo({top: next, behavior: 'instant'});
+            const actualTop = target.scrollTop || 0;
+            return {
+                found: true,
+                kind: scroller ? 'nested' : 'document',
+                top: actualTop,
+                height,
+                client,
+                at_end: actualTop >= maxTop - 4
+            };
+        }""",
+        {"selector": LOAN_TILE_SELECTOR, "direction": direction},
+    )
+
+
+def discover_cards(
+    page, report: dict[str, Any] | None = None, max_scroll_steps: int = 250
+) -> list[dict[str, str]]:
+    """Discover loan tiles while progressively traversing the list to its end."""
+    records_by_id: dict[str, dict[str, str]] = {}
+    scroll_steps = 0
+    stable_bottom_passes = 0
+    initial_count = 0
+
+    def collect_visible_dom_tiles() -> int:
+        nonlocal initial_count
+        cards = page.locator(LOAN_TILE_SELECTOR)
+        count = cards.count()
+        if scroll_steps == 0:
+            initial_count = count
+        for index in range(count):
+            card = cards.nth(index)
+            if not card.is_visible():
+                continue
+            element_id = card.get_attribute("id") or ""
+            loan_id = element_id.removeprefix("loan-")
+            if not loan_id or loan_id in records_by_id:
+                continue
+            text = card.inner_text()
+            normalized = clean(text)
+            due = re.search(
+                r"(\$[\d,]+\.\d{2})\s+due\s*[·•]\s*([^\n]+)",
+                normalized, re.I,
+            )
+            lines = [clean(line) for line in text.splitlines() if clean(line)]
+            records_by_id[loan_id] = {
+                "loan_id": loan_id,
+                "card_text": text,
+                "merchant": lines[0] if lines else "",
+                "next_amount": due.group(1) if due else "",
+                "next_date": due.group(2) if due else "",
+            }
+        return len(records_by_id)
+
+    collect_visible_dom_tiles()
+    last_scroll: dict[str, Any] = {}
+    reached_end = False
+    for _ in range(max_scroll_steps):
+        before = len(records_by_id)
+        last_scroll = _scroll_loan_list(page, "down")
+        scroll_steps += 1
+        page.wait_for_timeout(180)
+        after = collect_visible_dom_tiles()
+        if last_scroll.get("at_end") and after == before:
+            stable_bottom_passes += 1
+        else:
+            stable_bottom_passes = 0
+        if stable_bottom_passes >= 3:
+            reached_end = True
+            break
+
+    # Restore the list to its initial position before tile-by-tile extraction.
+    _scroll_loan_list(page, "top")
+    page.wait_for_timeout(150)
+    if report is not None:
+        report.update({
+            "initial_dom_tile_count": initial_count,
+            "unique_loan_count": len(records_by_id),
+            "scroll_steps": scroll_steps,
+            "reached_list_end": reached_end,
+            "scroll_container": last_scroll.get("kind", "unknown"),
+            "discovery_complete": reached_end,
         })
-    return records
+    if not reached_end:
+        raise RuntimeError(
+            "Loan-list discovery did not reach a stable end within the scroll "
+            f"limit ({max_scroll_steps} steps); found {len(records_by_id)} unique tiles. "
+            "Refusing to export a potentially incomplete account inventory."
+        )
+    return list(records_by_id.values())
 
 
 def parse_detail(
@@ -318,6 +409,7 @@ def export(state: RunState, validation: dict[str, Any]) -> None:
         "run_id": state.run_id,
         "extraction_timestamp": stamp(),
         "loans_discovered": len(state.discovered_ids),
+        "discovery": state.discovery,
         "loans_extracted": len(state.loans),
         "payment_records": len(state.payments),
         "failures": len(state.failures),
@@ -338,20 +430,35 @@ def locate_affirm_page(context):
     return page if page is not None else context.new_page()
 
 
+def _route_identifies_loan(url: str, loan_id: str) -> bool:
+    """Affirm's current loan-detail route ends in the selected loan identifier."""
+    try:
+        segments = [
+            unquote(segment) for segment in urlsplit(url).path.rstrip("/").split("/")
+            if segment
+        ]
+    except ValueError:
+        return False
+    return len(segments) >= 2 and segments[-2:] == ["loans", loan_id]
+
+
 def wait_for_matching_detail(page, loan_id: str, timeout_ms: int = 15000):
-    """Wait until the visible detail panel identifies the selected loan."""
+    """Wait until URL or panel metadata identifies the selected loan."""
     detail = page.locator(DETAIL_SELECTOR)
     detail.wait_for(state="visible", timeout=timeout_ms)
     deadline = time.monotonic() + timeout_ms / 1000
     while time.monotonic() < deadline:
+        panel_text = detail.inner_text()
+        current_url = getattr(page, "url", "")
+        if _route_identifies_loan(current_url, loan_id):
+            return detail, panel_text
         panel_id = detail.get_attribute("data-loan-id") or ""
         panel_label = detail.get_attribute("aria-label") or ""
-        panel_text = detail.inner_text()
         if panel_id == loan_id or loan_id in panel_label or loan_id in panel_text:
             return detail, panel_text
         time.sleep(0.25)
     raise RuntimeError(
-        "The detail panel became visible but did not expose the selected loan ID. "
+        "The visible detail panel and current URL did not identify the selected loan. "
         "Refusing to associate potentially stale detail content with this loan."
     )
 
@@ -365,6 +472,119 @@ def navigate_to_loans(page, logger: logging.Logger) -> bool:
     except Exception:
         logger.exception("Could not return to the loan list after processing a tile.")
         return False
+
+
+def _safe_dom_structure(page, loan_id: str) -> dict[str, Any]:
+    """Return allow-listed structural tokens, never page text or arbitrary attributes."""
+    return page.locator(DETAIL_SELECTOR).evaluate(
+        """(panel, selectedId) => {
+            const safe = (value) => String(value || '')
+                .replaceAll(selectedId, '<SELECTED_LOAN_ID>')
+                .replace(/[A-Z0-9]{4}-[A-Z0-9]{4}/gi, '<LOAN_ID>')
+                .slice(0, 100);
+            const structural = (node) => ({
+                tag: node.tagName.toLowerCase(),
+                id: safe(node.getAttribute('id')),
+                testid: safe(node.getAttribute('data-testid')),
+                role: safe(node.getAttribute('role')),
+                class_tokens: Array.from(node.classList || []).slice(0, 8).map(safe),
+                aria_selected: node.getAttribute('aria-selected'),
+                aria_expanded: node.getAttribute('aria-expanded'),
+                attribute_names: Array.from(node.attributes || []).map(a => a.name).sort()
+            });
+            const matchingAttributes = [];
+            const nodes = [];
+            const visit = (node, depth) => {
+                if (!node || node.nodeType !== Node.ELEMENT_NODE || depth > 4) return;
+                for (const attr of Array.from(node.attributes || [])) {
+                    if (attr.value && selectedId && attr.value.includes(selectedId)) {
+                        matchingAttributes.push(attr.name);
+                    }
+                }
+                nodes.push({depth, ...structural(node)});
+                for (const child of Array.from(node.children || []).slice(0, 30)) visit(child, depth + 1);
+            };
+            visit(panel, 0);
+            return {
+                panel: structural(panel),
+                selected_id_matches_attribute_names: Array.from(new Set(matchingAttributes)).sort(),
+                selected_id_appears_in_visible_text: (panel.innerText || '').includes(selectedId),
+                subtree: nodes.slice(0, 120)
+            };
+        }""",
+        loan_id,
+    )
+
+
+def _safe_tile_structure(page, loan_id: str) -> dict[str, Any]:
+    """Capture only allow-listed structural attributes from the clicked tile."""
+    return page.locator(
+        f'button[id="loan-{loan_id}"][data-testid^="loan-tile__"]'
+    ).evaluate(
+        """(node, selectedId) => {
+            const safe = (value) => String(value || '')
+                .replaceAll(selectedId, '<SELECTED_LOAN_ID>')
+                .replace(/[A-Z0-9]{4}-[A-Z0-9]{4}/gi, '<LOAN_ID>')
+                .slice(0, 100);
+            return {
+                tag: node.tagName.toLowerCase(),
+                id: safe(node.getAttribute('id')),
+                testid: safe(node.getAttribute('data-testid')),
+                role: safe(node.getAttribute('role')),
+                aria_selected: node.getAttribute('aria-selected'),
+                aria_expanded: node.getAttribute('aria-expanded'),
+                class_tokens: Array.from(node.classList || []).slice(0, 8).map(safe)
+            };
+        }""",
+        loan_id,
+    )
+
+
+def run_diagnostics() -> int:
+    """Inspect one opened detail panel without exporting or logging account data."""
+    logger = configure_log()
+    start_dedicated_chrome(logger)
+    report: dict[str, Any] = {
+        "captured_at": stamp(),
+        "mode": "structure-only",
+        "sensitive_values_recorded": False,
+    }
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.connect_over_cdp(f"http://{DEBUG_HOST}:{DEBUG_PORT}")
+        if not browser.contexts:
+            raise RuntimeError("Dedicated Chrome started, but no browser context exists.")
+        page = locate_affirm_page(browser.contexts[0])
+        try:
+            page.goto(AFFIRM_URL, wait_until="domcontentloaded", timeout=60000)
+            page.locator(LOAN_TILE_SELECTOR).first.wait_for(timeout=30000)
+            discovery = {}
+            cards = discover_cards(page, report=discovery)
+            report["discovery"] = discovery
+            if not cards:
+                raise RuntimeError("No visible loan tiles matched the historical selector.")
+            # Clicking a loan tile only opens its read-only detail panel.
+            tile = page.locator(
+                f'button[id="loan-{cards[0]["loan_id"]}"][data-testid^="loan-tile__"]'
+            )
+            tile.click()
+            panel = page.locator(DETAIL_SELECTOR)
+            panel.wait_for(state="visible", timeout=20000)
+            report["tile_count"] = len(cards)
+            report["selected_tile"] = _safe_tile_structure(page, cards[0]["loan_id"])
+            report["detail_panel"] = _safe_dom_structure(page, cards[0]["loan_id"])
+            report["result"] = "panel-opened"
+        except Exception as exc:
+            # Error class only: exception messages can contain URLs or page data.
+            report["result"] = "diagnostic-failed"
+            report["error_type"] = type(exc).__name__
+    DIAGNOSTICS_DIR.mkdir(parents=True, exist_ok=True)
+    output = DIAGNOSTICS_DIR / f"structure_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"Structure-only diagnostic saved to: {output}")
+    print(json.dumps({k: v for k, v in report.items() if k != "detail_panel"}, indent=2))
+    if "detail_panel" in report:
+        print(json.dumps(report["detail_panel"], indent=2))
+    return 0 if report.get("result") == "panel-opened" else 2
 
 
 def run(resume: bool = False) -> int:
@@ -411,7 +631,9 @@ def run(resume: bool = False) -> int:
                 f"at {folder}, then update the selector based on the captured DOM."
             ) from exc
 
-        cards = discover_cards(page)
+        discovery = {}
+        cards = discover_cards(page, report=discovery)
+        state.discovery = discovery
         if not cards:
             folder = write_diagnostics(page, "zero_visible_loan_tiles", logger)
             raise RuntimeError(
@@ -433,6 +655,12 @@ def run(resume: bool = False) -> int:
                 row for row in state.loans
                 if row.get("LoanID") not in incomplete_ids
             ]
+            # Discard associated checkpoint payments too; otherwise a retry
+            # can append duplicate or stale events for the same loan.
+            state.payments = [
+                row for row in state.payments
+                if row.get("LoanID") not in incomplete_ids
+            ]
             state.warnings.append(
                 "Removed incomplete checkpoint loan rows for retry: "
                 + ", ".join(sorted(incomplete_ids))
@@ -440,6 +668,12 @@ def run(resume: bool = False) -> int:
         completed = set(complete_by_id)
 
         for number, card in enumerate(cards, 1):
+            if page.is_closed():
+                state.warnings.append(
+                    "Browser page closed unexpectedly; stopped without attempting "
+                    "further loan interactions."
+                )
+                break
             loan_id = card["loan_id"]
             if loan_id in completed:
                 continue
@@ -458,6 +692,10 @@ def run(resume: bool = False) -> int:
                     )
                 state.loans.append(loan)
                 state.payments.extend(payments)
+                state.failures = [
+                    failure for failure in state.failures
+                    if failure.get("loan_id") != loan_id
+                ]
                 completed.add(loan_id)
                 logger.info(
                     "[%s/%s] Extracted loan %s (%s events)",
@@ -471,6 +709,13 @@ def run(resume: bool = False) -> int:
                 logger.exception("Failed to extract loan %s.", loan_id)
             finally:
                 save_state(checkpoint, state)
+                if page.is_closed():
+                    state.warnings.append(
+                        "Browser page closed unexpectedly; stopped before returning "
+                        "to the loan list."
+                    )
+                    save_state(checkpoint, state)
+                    break
                 if not navigate_to_loans(page, logger):
                     state.warnings.append(
                         "Could not return to the loan list after processing "
@@ -486,7 +731,9 @@ def run(resume: bool = False) -> int:
             "Run finished: %s loans extracted, %s payment records, %s failures.",
             len(state.loans), len(state.payments), len(state.failures),
         )
-        if state.failures or validation["missing_detail_extractions"] or validation["incomplete_loan_records"]:
+        if (state.failures or validation["missing_detail_extractions"]
+                or validation["incomplete_loan_records"]
+                or not state.discovery.get("discovery_complete", False)):
             return 2
         return 0
 
@@ -494,6 +741,10 @@ def run(resume: bool = False) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Read-only Affirm loan exporter")
     parser.add_argument("--resume", action="store_true", help="resume from affirm_checkpoint.json")
+    parser.add_argument(
+        "--diagnose", action="store_true",
+        help="open the first loan detail and save a structure-only DOM report; no exports",
+    )
     parser.add_argument(
         "--offline-parse", metavar="FILE",
         help="parse a saved plain-text detail fixture without opening Chrome",
@@ -507,6 +758,8 @@ def main() -> None:
         )
         print(json.dumps({"loan": loan, "payment_count": len(payments)}, indent=2))
         return
+    if args.diagnose:
+        raise SystemExit(run_diagnostics())
     raise SystemExit(run(resume=args.resume))
 
 

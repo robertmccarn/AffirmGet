@@ -6,6 +6,8 @@ from recovered_main import (
     parse_detail,
     validate,
     wait_for_matching_detail,
+    _route_identifies_loan,
+    discover_cards,
 )
 
 
@@ -86,6 +88,126 @@ $15.37
         self.assertEqual(result["missing_detail_extractions"], ["SYNTHETIC-LOAN-003"])
         self.assertEqual(result["incomplete_loan_records"], ["SYNTHETIC-LOAN-002"])
 
+    def test_affirm_detail_route_identifies_exact_selected_loan(self):
+        self.assertTrue(_route_identifies_loan(
+            "https://www.affirm.com/u/loans/R0CG-B5FB", "R0CG-B5FB"
+        ))
+        self.assertFalse(_route_identifies_loan(
+            "https://www.affirm.com/u/loans/R0CG-B5FB", "LNGV-23YU"
+        ))
+        self.assertFalse(_route_identifies_loan(
+            "https://www.affirm.com/u/loans", "R0CG-B5FB"
+        ))
+        self.assertFalse(_route_identifies_loan(
+            "https://www.affirm.com/u/other/R0CG-B5FB", "R0CG-B5FB"
+        ))
+
+    def test_detail_identity_can_be_verified_by_current_route(self):
+        class FakeDetail:
+            def wait_for(self, **kwargs):
+                return None
+
+            def get_attribute(self, name):
+                return ""
+
+            def inner_text(self):
+                return "Details for selected loan"
+
+        class FakePage:
+            url = "https://www.affirm.com/u/loans/R0CG-B5FB"
+
+            def locator(self, selector):
+                return FakeDetail()
+
+        detail, text = wait_for_matching_detail(
+            FakePage(), "R0CG-B5FB", timeout_ms=25
+        )
+        self.assertEqual(text, "Details for selected loan")
+        self.assertIsNotNone(detail)
+
+    def test_discovery_counts_unique_tiles_after_full_list_traversal(self):
+        class FakeCard:
+            def __init__(self, loan_id, merchant):
+                self.loan_id = loan_id
+                self.merchant = merchant
+
+            def is_visible(self):
+                return True
+
+            def get_attribute(self, name):
+                return f"loan-{self.loan_id}" if name == "id" else ""
+
+            def inner_text(self):
+                return f"{self.merchant}\\nAffirm Virtual Card\\n$10.00 due · Dec 9"
+
+        class FakeCards:
+            def __init__(self):
+                self.items = [
+                    FakeCard("AAAA-1111", "Merchant A"),
+                    FakeCard("BBBB-2222", "Merchant B"),
+                ]
+
+            def count(self):
+                return len(self.items)
+
+            def nth(self, index):
+                return self.items[index]
+
+        class FakePage:
+            def __init__(self):
+                self.cards = FakeCards()
+
+            def locator(self, selector):
+                return self.cards
+
+            def evaluate(self, script, args):
+                return {"kind": "nested", "at_end": True, "top": 100, "height": 100, "client": 100}
+
+            def wait_for_timeout(self, milliseconds):
+                pass
+
+        report = {}
+        cards = discover_cards(FakePage(), report=report, max_scroll_steps=5)
+        self.assertEqual([card["loan_id"] for card in cards], ["AAAA-1111", "BBBB-2222"])
+        self.assertEqual(report["initial_dom_tile_count"], 2)
+        self.assertEqual(report["unique_loan_count"], 2)
+        self.assertTrue(report["discovery_complete"])
+        self.assertTrue(report["reached_list_end"])
+
+    def test_discovery_refuses_to_claim_complete_when_scroll_limit_hit(self):
+        class FakeCard:
+            def is_visible(self):
+                return True
+
+            def get_attribute(self, name):
+                return "loan-AAAA-1111" if name == "id" else ""
+
+            def inner_text(self):
+                return "Merchant A\\nAffirm Virtual Card"
+
+        class FakeCards:
+            def count(self):
+                return 1
+
+            def nth(self, index):
+                return FakeCard()
+
+        class FakePage:
+            def locator(self, selector):
+                return FakeCards()
+
+            def evaluate(self, script, args):
+                return {"kind": "nested", "at_end": False, "top": 50, "height": 500, "client": 100}
+
+            def wait_for_timeout(self, milliseconds):
+                pass
+
+        report = {}
+        with self.assertRaisesRegex(RuntimeError, "did not reach a stable end"):
+            discover_cards(FakePage(), report=report, max_scroll_steps=2)
+        self.assertFalse(report["discovery_complete"])
+        self.assertEqual(report["unique_loan_count"], 1)
+
     def test_detail_identity_mismatch_is_rejected(self):
         class FakeDetail:
             def wait_for(self, **kwargs):
@@ -101,7 +223,7 @@ $15.37
             def locator(self, selector):
                 return FakeDetail()
 
-        with self.assertRaisesRegex(RuntimeError, "did not expose the selected loan ID"):
+        with self.assertRaisesRegex(RuntimeError, "did not identify the selected loan"):
             wait_for_matching_detail(FakePage(), "SYNTHETIC-LOAN-001", timeout_ms=25)
 
 

@@ -67,6 +67,37 @@ Resume a partially completed run:
 py main.py --resume
 ```
 
+## Loan detail identity
+
+Affirm's current loan detail page uses a URL of the form
+`/u/loans/{loan_id}`. The exporter now accepts an exact match of the final
+two URL path segments (`loans` and the selected loan ID) as identity evidence,
+in addition to the existing detail-panel metadata/text checks. It does not
+accept a partial ID match or a different route.
+
+## Live-page diagnostics
+
+If the detail-panel identity check fails, do not disable it. Run the
+structure-only diagnostic instead:
+
+```powershell
+py main.py --diagnose
+```
+
+This launches the dedicated Chrome profile, progressively scrolls the loan
+list to its end, and opens the first discovered loan tile. The report includes
+the initially rendered tile count, unique loan count found across the traversal,
+number of scroll steps, scroll-container type, and whether a stable list end was
+reached. It also records a limited DOM structure report under `diagnostics/`.
+Structural values are allow-listed; loan-ID-shaped values are redacted. It does
+not save page text, merchant names, balances, payment details, screenshots, or
+full HTML, and it does not create or overwrite loan/payment exports. The
+diagnostic interacts only with the read-only loan detail view; it does not open
+payment or account-setting controls.
+
+The normal exporter uses the same full-list discovery pass. It refuses to claim
+a successful run if the scroll traversal cannot establish a stable end.
+
 Use `--resume` only for the checkpoint you intend to continue. To start a fresh
 run, remove the local `affirm_checkpoint.json` first.
 
