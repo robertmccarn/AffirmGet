@@ -1,0 +1,52 @@
+﻿# Browser profiles and sessions
+affirm_browser_profile/
+affirm_scraper_chrome/
+AffirmScraperChrome/
+
+# Local account data and exports
+affirm_data/
+affirm_debug/
+affirm_loan_details/
+diagnostics/
+output/
+exports/
+
+# Financial exports and runtime files
+*.csv
+*.log
+*.har
+*.checkpoint
+*.state
+affirm_checkpoint.json
+affirm_summary.json
+
+# Local captures
+*.html
+*.png
+*.jpg
+*.jpeg
+*.webp
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Sensitive material
+*.pem
+*.key
+credentials/
+secrets/
+
+# Text files (preserve dependency manifest)
+*.txt
+!requirements.txt
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

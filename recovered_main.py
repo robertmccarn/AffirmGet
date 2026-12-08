@@ -1,0 +1,461 @@
+"""Read-only exporter for loan information displayed in Affirm's web UI.
+
+This program does not open payment dialogs, submit payments, change AutoPay,
+or modify account settings. It reads visible loan tiles and loan-detail text.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parent
+AFFIRM_URL = "https://www.affirm.com/u/loans"
+DEBUG_HOST = "127.0.0.1"
+DEBUG_PORT = int(os.environ.get("AFFIRM_DEBUG_PORT", "9222"))
+PROFILE_DIR = Path(os.environ.get(
+    "AFFIRM_CHROME_PROFILE", str(Path.home() / "AffirmScraperChrome")
+)).expanduser()
+CHROME_EXE = Path(os.environ.get(
+    "AFFIRM_CHROME_EXE",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+)).expanduser()
+
+# This is the historical selector contract. It is intentionally not broadened
+# automatically: a changed page should produce diagnostics, not false matches.
+LOAN_TILE_SELECTOR = 'button[id^="loan-"][data-testid^="loan-tile__"]'
+DETAIL_SELECTOR = "#loan-details"
+DIAGNOSTICS_DIR = ROOT / "diagnostics"
+
+LOAN_FIELDS = [
+    "LoanID", "Merchant", "LoanType", "PurchasePrice", "APR",
+    "TotalScheduledPayments", "PaymentsRemaining", "PaidToDate",
+    "RemainingBalance", "NextPaymentAmount", "NextPaymentDate",
+    "ExtractionTimestamp",
+]
+PAYMENT_FIELDS = [
+    "PaymentID", "LoanID", "PaymentDate", "Amount", "Status",
+    "PaymentType", "ExtractionTimestamp",
+]
+
+
+@dataclass
+class RunState:
+    run_id: str
+    started_at: str
+    discovered_ids: list[str] = field(default_factory=list)
+    loans: list[dict[str, Any]] = field(default_factory=list)
+    payments: list[dict[str, Any]] = field(default_factory=list)
+    failures: list[dict[str, str]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def stamp() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def clean(value: str | None) -> str:
+    return re.sub(r"\s+", " ", value or "").strip()
+
+
+def amount(value: str | None) -> str:
+    match = re.search(r"-?\$[\d,]+(?:\.\d{2})?", value or "")
+    return match.group(0) if match else ""
+
+
+def configure_log() -> logging.Logger:
+    logger = logging.getLogger("affirm_scraper")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    file_handler = logging.FileHandler(ROOT / "affirm_run.log", encoding="utf-8")
+    file_handler.setFormatter(formatter)
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
+    logger.addHandler(stream_handler)
+    return logger
+
+
+def cdp_version() -> dict[str, Any] | None:
+    """Return CDP metadata if something is listening; do not attach here."""
+    try:
+        with urllib.request.urlopen(
+            f"http://{DEBUG_HOST}:{DEBUG_PORT}/json/version", timeout=1
+        ) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except (OSError, urllib.error.URLError, json.JSONDecodeError):
+        return None
+
+
+def start_dedicated_chrome(logger: logging.Logger) -> None:
+    """Start our own profile; refuse ambiguous attachment to an existing CDP."""
+    existing = cdp_version()
+    if existing:
+        raise RuntimeError(
+            f"Something is already listening on CDP port {DEBUG_PORT} "
+            f"({existing.get('Browser', 'unknown browser')}). For safety this "
+            "script will not attach to an unverified browser session. Close "
+            "that debugging session, or set AFFIRM_DEBUG_PORT to an unused port."
+        )
+    if not CHROME_EXE.is_file():
+        raise RuntimeError(
+            f"Chrome executable not found at {CHROME_EXE}. Set AFFIRM_CHROME_EXE "
+            "to your Chrome executable path."
+        )
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    logger.info("Launching dedicated Chrome profile: %s", PROFILE_DIR)
+    subprocess.Popen(
+        [
+            str(CHROME_EXE),
+            f"--remote-debugging-port={DEBUG_PORT}",
+            f"--user-data-dir={PROFILE_DIR}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--start-maximized",
+            AFFIRM_URL,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    for _ in range(30):
+        if cdp_version():
+            return
+        time.sleep(1)
+    raise RuntimeError(
+        f"Chrome did not expose CDP on {DEBUG_HOST}:{DEBUG_PORT}. "
+        "Check Chrome startup and the configured executable/profile."
+    )
+
+
+def write_diagnostics(page, reason: str, logger: logging.Logger) -> Path:
+    """Save local troubleshooting artifacts; these may contain financial data."""
+    DIAGNOSTICS_DIR.mkdir(parents=True, exist_ok=True)
+    tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+    folder = DIAGNOSTICS_DIR / f"{tag}_{re.sub(r'[^a-zA-Z0-9_-]', '_', reason)[:32]}"
+    folder.mkdir(parents=True, exist_ok=True)
+
+    metadata = {
+        "captured_at": stamp(),
+        "reason": reason,
+        "url": page.url,
+    }
+    try:
+        metadata["title"] = page.title()
+    except Exception as exc:
+        metadata["title_error"] = str(exc)
+    try:
+        # Keep only a short text sample in the metadata. Full HTML and screenshots
+        # are account-sensitive and remain local under the ignored diagnostics dir.
+        metadata["visible_text_sample"] = clean(page.locator("body").inner_text())[:1200]
+    except Exception as exc:
+        metadata["visible_text_error"] = str(exc)
+    try:
+        page.screenshot(path=str(folder / "page.png"), full_page=True, timeout=10000)
+    except Exception as exc:
+        metadata["screenshot_error"] = str(exc)
+    try:
+        (folder / "page.html").write_text(page.content(), encoding="utf-8")
+    except Exception as exc:
+        metadata["html_error"] = str(exc)
+    try:
+        elements = page.locator("button").evaluate_all(
+            """els => els.slice(0, 150).map(e => ({
+                id: e.id || "",
+                testid: e.getAttribute("data-testid") || "",
+                aria: e.getAttribute("aria-label") || "",
+                text: (e.innerText || "").trim().slice(0, 160),
+                disabled: !!e.disabled
+            }))"""
+        )
+        (folder / "buttons.json").write_text(
+            json.dumps(elements, indent=2), encoding="utf-8"
+        )
+    except Exception as exc:
+        metadata["button_inventory_error"] = str(exc)
+    (folder / "metadata.json").write_text(
+        json.dumps(metadata, indent=2), encoding="utf-8"
+    )
+    logger.error(
+        "Diagnostics saved to %s. These files may contain private financial "
+        "information; do not commit or share them without reviewing/redacting.",
+        folder,
+    )
+    return folder
+
+
+def discover_cards(page) -> list[dict[str, str]]:
+    cards = page.locator(LOAN_TILE_SELECTOR)
+    records: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for index in range(cards.count()):
+        card = cards.nth(index)
+        if not card.is_visible():
+            continue
+        element_id = card.get_attribute("id") or ""
+        loan_id = element_id.removeprefix("loan-")
+        if not loan_id or loan_id in seen:
+            continue
+        seen.add(loan_id)
+        text = card.inner_text()
+        normalized = clean(text)
+        due = re.search(r"(\$[\d,]+\.\d{2})\s+due\s*[·•]\s*([^\n]+)", normalized, re.I)
+        lines = [clean(line) for line in text.splitlines() if clean(line)]
+        records.append({
+            "loan_id": loan_id,
+            "card_text": text,
+            "merchant": lines[0] if lines else "",
+            "next_amount": due.group(1) if due else "",
+            "next_date": due.group(2) if due else "",
+        })
+    return records
+
+
+def parse_detail(
+    loan_id: str, card: dict[str, str], text: str, extracted_at: str
+) -> tuple[dict[str, str], list[dict[str, str]]]:
+    lines = [clean(line) for line in text.splitlines() if clean(line)]
+    compact = clean(text)
+
+    def capture(pattern: str) -> str:
+        match = re.search(pattern, compact, re.I)
+        return match.group(1) if match else ""
+
+    payments_left = capture(r"(\d+)\s+payments?\s+left")
+    merchant = lines[0] if lines else card.get("merchant", "")
+    loan_type = next(
+        (line for line in lines[1:8]
+         if re.search(r"Virtual Card|General merchandise", line, re.I)),
+        "",
+    )
+    loan = {
+        "LoanID": loan_id,
+        "Merchant": merchant or card.get("merchant", ""),
+        "LoanType": loan_type,
+        "PurchasePrice": amount(capture(r"Purchase price\s+(\$[\d,]+\.\d{2})")),
+        "APR": capture(r"([\d.]+%\s*APR)"),
+        "TotalScheduledPayments": amount(
+            capture(r"Total of payments\s+(\$[\d,]+\.\d{2})")
+        ),
+        "PaymentsRemaining": payments_left,
+        "PaidToDate": amount(capture(r"Paid to date\s+(\$[\d,]+\.\d{2})")),
+        "RemainingBalance": amount(capture(r"Remaining\s+(\$[\d,]+\.\d{2})")),
+        "NextPaymentAmount": card.get("next_amount", ""),
+        "NextPaymentDate": card.get("next_date", ""),
+        "ExtractionTimestamp": extracted_at,
+    }
+
+    payment_rows: list[dict[str, str]] = []
+    for pos, line in enumerate(lines):
+        match = re.match(r"^(Paid|Adjustment|Processed|AutoPay):\s*(.+)$", line, re.I)
+        if not match:
+            continue
+        payment_type, payment_date = match.group(1), match.group(2)
+        payment_amount = ""
+        for candidate in lines[pos + 1:pos + 4]:
+            if re.match(r"^(Paid|Adjustment|Processed|AutoPay):", candidate, re.I):
+                break
+            payment_amount = amount(candidate)
+            if payment_amount:
+                break
+        status = "Scheduled" if payment_type.lower() == "autopay" else payment_type
+        payment_id = f"{loan_id}|{payment_type}|{payment_date}|{payment_amount}"
+        payment_rows.append({
+            "PaymentID": payment_id,
+            "LoanID": loan_id,
+            "PaymentDate": payment_date,
+            "Amount": payment_amount,
+            "Status": status,
+            "PaymentType": payment_type,
+            "ExtractionTimestamp": extracted_at,
+        })
+    return loan, payment_rows
+
+
+def save_state(path: Path, state: RunState) -> None:
+    path.write_text(json.dumps(asdict(state), indent=2), encoding="utf-8")
+
+
+def validate(state: RunState) -> dict[str, Any]:
+    loan_ids = [row["LoanID"] for row in state.loans]
+    payment_ids = [row["PaymentID"] for row in state.payments]
+    return {
+        "duplicate_loan_ids": sorted({x for x in loan_ids if loan_ids.count(x) > 1}),
+        "duplicate_payment_ids": sorted({x for x in payment_ids if payment_ids.count(x) > 1}),
+        "missing_detail_extractions": sorted(set(state.discovered_ids) - set(loan_ids)),
+        "loans_without_ids": sum(not x for x in loan_ids),
+        "payments_without_amount": sum(not row["Amount"] for row in state.payments),
+    }
+
+
+def export(state: RunState, validation: dict[str, Any]) -> None:
+    # Preserve every row. Validation reports duplicates rather than silently
+    # hiding them through dict-based de-duplication.
+    exports = [
+        ("affirm_loans.csv", LOAN_FIELDS, state.loans),
+        ("affirm_payments.csv", PAYMENT_FIELDS, state.payments),
+    ]
+    for filename, fields, rows in exports:
+        with (ROOT / filename).open("w", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+    summary = {
+        "run_id": state.run_id,
+        "extraction_timestamp": stamp(),
+        "loans_discovered": len(state.discovered_ids),
+        "loans_extracted": len(state.loans),
+        "payment_records": len(state.payments),
+        "failures": len(state.failures),
+        "warnings": state.warnings,
+        "validation": validation,
+    }
+    (ROOT / "affirm_summary.json").write_text(
+        json.dumps(summary, indent=2), encoding="utf-8"
+    )
+
+
+def load_state(path: Path) -> RunState:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    return RunState(**raw)
+
+
+def run(resume: bool = False) -> int:
+    logger = configure_log()
+    checkpoint = ROOT / "affirm_checkpoint.json"
+    if resume and checkpoint.exists():
+        state = load_state(checkpoint)
+        logger.info("Resuming run %s", state.run_id)
+    else:
+        state = RunState(
+            run_id=datetime.now().strftime("%Y%m%dT%H%M%S"),
+            started_at=stamp(),
+        )
+
+    start_dedicated_chrome(logger)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.connect_over_cdp(
+            f"http://{DEBUG_HOST}:{DEBUG_PORT}"
+        )
+        if not browser.contexts:
+            raise RuntimeError("Dedicated Chrome started, but no browser context exists.")
+        context = browser.contexts[0]
+        page = next(
+            (candidate for candidate in context.pages if "affirm.com" in candidate.url),
+            context.new_page(),
+        )
+        page.goto(AFFIRM_URL, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(2500)
+
+        current_url = page.url.lower()
+        body_text = clean(page.locator("body").inner_text())[:5000].lower()
+        auth_signals = (
+            "/signin" in current_url,
+            "/login" in current_url,
+            "sign in to affirm" in body_text,
+            "log in to affirm" in body_text,
+        )
+        if any(auth_signals):
+            folder = write_diagnostics(page, "authentication_required", logger)
+            raise RuntimeError(
+                "Affirm authentication appears to be required. Sign in manually "
+                f"in the dedicated Chrome window, then rerun. Diagnostics: {folder}"
+            )
+
+        try:
+            page.locator(LOAN_TILE_SELECTOR).first.wait_for(timeout=20000)
+        except Exception as exc:
+            folder = write_diagnostics(page, "loan_tile_selector_timeout", logger)
+            raise RuntimeError(
+                "The expected historical loan-tile selector was not found. "
+                "No selector fallback was attempted. Inspect diagnostics locally "
+                f"at {folder}, then update the selector based on the captured DOM."
+            ) from exc
+
+        cards = discover_cards(page)
+        if not cards:
+            folder = write_diagnostics(page, "zero_visible_loan_tiles", logger)
+            raise RuntimeError(
+                "The selector matched no visible loan tiles. No empty export was "
+                f"written. Inspect diagnostics at {folder}."
+            )
+
+        state.discovered_ids = [card["loan_id"] for card in cards]
+        completed = {row["LoanID"] for row in state.loans}
+        for number, card in enumerate(cards, 1):
+            if card["loan_id"] in completed:
+                continue
+            try:
+                tile = page.locator(f'button#{card["loan_id"] and "loan-" + card["loan_id"]}')
+                tile.scroll_into_view_if_needed()
+                tile.click()
+                detail = page.locator(DETAIL_SELECTOR)
+                detail.wait_for(state="visible", timeout=15000)
+                loan, payments = parse_detail(
+                    card["loan_id"], card, detail.inner_text(), stamp()
+                )
+                state.loans.append(loan)
+                state.payments.extend(payments)
+                completed.add(card["loan_id"])
+                logger.info(
+                    "[%s/%s] Extracted loan %s (%s events)",
+                    number, len(cards), card["loan_id"], len(payments),
+                )
+            except Exception as exc:
+                state.failures.append({
+                    "loan_id": card["loan_id"],
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
+                logger.exception("Failed to extract one loan tile.")
+            finally:
+                save_state(checkpoint, state)
+                page.goto(AFFIRM_URL, wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(1000)
+
+        validation = validate(state)
+        export(state, validation)
+        save_state(checkpoint, state)
+        logger.info(
+            "Run finished: %s loans extracted, %s payment records, %s failures.",
+            len(state.loans), len(state.payments), len(state.failures),
+        )
+        if state.failures or validation["missing_detail_extractions"]:
+            return 2
+        return 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Read-only Affirm loan exporter")
+    parser.add_argument("--resume", action="store_true", help="resume from affirm_checkpoint.json")
+    parser.add_argument(
+        "--offline-parse", metavar="FILE",
+        help="parse a saved plain-text detail fixture without opening Chrome",
+    )
+    args = parser.parse_args()
+    if args.offline_parse:
+        detail_text = Path(args.offline_parse).read_text(encoding="utf-8")
+        loan, payments = parse_detail(
+            "SYNTHETIC-LOAN", {"merchant": "", "next_amount": "", "next_date": ""},
+            detail_text, stamp(),
+        )
+        print(json.dumps({"loan": loan, "payment_count": len(payments)}, indent=2))
+        return
+    raise SystemExit(run(resume=args.resume))
+
+
+if __name__ == "__main__":
+    main()
