@@ -67,6 +67,23 @@ Resume a partially completed run:
 py main.py --resume
 ```
 
+## Live-page diagnostics
+
+If the detail-panel identity check fails, do not disable it. Run the
+structure-only diagnostic instead:
+
+```powershell
+py main.py --diagnose
+```
+
+This launches the dedicated Chrome profile, opens the first visible loan tile,
+and records a limited DOM structure report under `diagnostics/`. It records
+element/tag names, attribute *names*, and boolean identity-match evidence only.
+It does not save page text, merchant names, loan IDs, balances, payment details,
+screenshots, or full HTML, and it does not create or overwrite loan/payment
+exports. The diagnostic still interacts only with the read-only loan detail
+view; it does not open payment or account-setting controls.
+
 Use `--resume` only for the checkpoint you intend to continue. To start a fresh
 run, remove the local `affirm_checkpoint.json` first.
 
