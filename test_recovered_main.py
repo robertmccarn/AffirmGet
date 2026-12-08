@@ -87,6 +87,8 @@ $15.37
         self.assertEqual(result["duplicate_loan_ids"], ["SYNTHETIC-LOAN-001"])
         self.assertEqual(result["missing_detail_extractions"], ["SYNTHETIC-LOAN-003"])
         self.assertEqual(result["incomplete_loan_records"], ["SYNTHETIC-LOAN-002"])
+        self.assertEqual(result["field_coverage"]["RemainingBalance"]["populated"], 2)
+        self.assertEqual(result["field_coverage"]["RemainingBalance"]["missing"], 1)
 
     def test_affirm_detail_route_identifies_exact_selected_loan(self):
         self.assertTrue(_route_identifies_loan(
@@ -225,6 +227,86 @@ $15.37
 
         with self.assertRaisesRegex(RuntimeError, "did not identify the selected loan"):
             wait_for_matching_detail(FakePage(), "SYNTHETIC-LOAN-001", timeout_ms=25)
+
+
+    def test_detail_parser_accepts_label_variants_and_keeps_payoff_distinct(self):
+        text = """Example Merchant
+Affirm Virtual Card
+Purchase amount: $351.48
+Interest rate: 29.99%
+Total payments: $390.00
+Paid to date: $210.98
+Remaining balance: $140.50
+Payoff amount: $138.72
+5 payments left
+"""
+        loan, _ = parse_detail(
+            "SYNTHETIC-LOAN-002",
+            {"merchant": "Example Merchant", "next_amount": "", "next_date": ""},
+            text,
+            "2026-12-08T00:00:00+00:00",
+        )
+        self.assertEqual(loan["PurchasePrice"], "$351.48")
+        self.assertEqual(loan["APR"], "29.99%")
+        self.assertEqual(loan["TotalScheduledPayments"], "$390.00")
+        self.assertEqual(loan["RemainingBalance"], "$140.50")
+        self.assertEqual(loan["PayoffAmount"], "$138.72")
+        self.assertNotEqual(loan["PayoffAmount"], loan["RemainingBalance"])
+
+    def test_detail_attributes_and_schedule_events_are_read_from_separate_tabs(self):
+        details = """Example Merchant
+Affirm Virtual Card
+Purchase price: $351.48
+Total of payments: $390.00
+"""
+        schedule = """APR 29.99%
+Paid to date $210.98
+Remaining $140.50
+5 payments left
+Paid: Nov 1
+-$30.14
+"""
+        loan, payments = parse_detail(
+            "SYNTHETIC-LOAN-TABS",
+            {"merchant": "Example Merchant", "next_amount": "$30.14", "next_date": "Jan 1"},
+            details,
+            "2026-12-08T00:00:00+00:00",
+            schedule_text=schedule,
+        )
+        self.assertEqual(loan["PurchasePrice"], "$351.48")
+        self.assertEqual(loan["TotalScheduledPayments"], "$390.00")
+        self.assertEqual(loan["APR"], "29.99%")
+        self.assertEqual(loan["RemainingBalance"], "$140.50")
+        self.assertEqual(len(payments), 1)
+        self.assertEqual(payments[0]["PaymentType"], "Paid")
+        self.assertEqual(payments[0]["Amount"], "-$30.14")
+
+    def test_detail_parser_does_not_infer_payoff_from_remaining_balance(self):
+        text = """Example Merchant
+Remaining $140.50
+"""
+        loan, _ = parse_detail(
+            "SYNTHETIC-LOAN-003",
+            {"merchant": "Example Merchant", "next_amount": "", "next_date": ""},
+            text,
+            "2026-12-08T00:00:00+00:00",
+        )
+        self.assertEqual(loan["RemainingBalance"], "$140.50")
+        self.assertEqual(loan["PayoffAmount"], "")
+
+    def test_field_label_evidence_excludes_sensitive_values(self):
+        from recovered_main import field_label_evidence
+        evidence = field_label_evidence(
+            "Merchant Example Shop\nPurchase price $351.48\nAPR 29.99%\n"
+            "Remaining $140.50\nPayoff amount $138.72"
+        )
+        fields = {item["field"] for item in evidence}
+        self.assertTrue({"PurchasePrice", "APR", "RemainingBalance", "PayoffAmount"}.issubset(fields))
+        serialized = str(evidence)
+        self.assertNotIn("$351.48", serialized)
+        self.assertNotIn("$140.50", serialized)
+        self.assertNotIn("$138.72", serialized)
+        self.assertNotIn("29.99", serialized)
 
 
 if __name__ == "__main__":

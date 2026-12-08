@@ -45,7 +45,7 @@ DIAGNOSTICS_DIR = ROOT / "diagnostics"
 LOAN_FIELDS = [
     "LoanID", "Merchant", "LoanType", "PurchasePrice", "APR",
     "TotalScheduledPayments", "PaymentsRemaining", "PaidToDate",
-    "RemainingBalance", "NextPaymentAmount", "NextPaymentDate",
+    "RemainingBalance", "PayoffAmount", "NextPaymentAmount", "NextPaymentDate",
     "ExtractionTimestamp",
 ]
 PAYMENT_FIELDS = [
@@ -307,16 +307,74 @@ def discover_cards(
     return list(records_by_id.values())
 
 
+def _capture_first(text: str, patterns: tuple[str, ...]) -> str:
+    for pattern in patterns:
+        match = re.search(pattern, text, re.I)
+        if match:
+            return match.group(1).strip()
+    return ""
+
+
+def field_label_evidence(text: str) -> list[dict[str, Any]]:
+    """Return field labels and token-presence flags only, never account values."""
+    labels = {
+        "PurchasePrice": r"purchase\s+(?:price|amount)",
+        "APR": r"(?:apr|annual percentage rate|interest rate)",
+        "TotalScheduledPayments": r"total\s+(?:of\s+)?payments|total payment amount",
+        "PaidToDate": r"paid\s+to\s+date",
+        "RemainingBalance": r"remaining(?:\s+balance)?",
+        "PayoffAmount": r"(?:payoff|pay\s*off)(?:\s+(?:amount|quote|balance))?|amount\s+to\s+pay\s*off",
+    }
+    lines = [clean(part) for part in text.splitlines()]
+    evidence = []
+    for index, line in enumerate(lines):
+        if not line:
+            continue
+        for field_name, label_pattern in labels.items():
+            if not re.search(label_pattern, line, re.I):
+                continue
+            # Values may be rendered on the line immediately following a label.
+            nearby = " ".join(lines[index:index + 2])
+            evidence.append({
+                "field": field_name,
+                "has_currency_token": bool(re.search(r"-?\$[\d,]+(?:\.\d{2})?", nearby)),
+                "has_percent_token": bool(re.search(r"\d+(?:\.\d+)?\s*%", nearby)),
+                "has_numeric_token": bool(re.search(r"\d", nearby)),
+            })
+    return evidence
+
+
 def parse_detail(
-    loan_id: str, card: dict[str, str], text: str, extracted_at: str
+    loan_id: str, card: dict[str, str], text: str, extracted_at: str,
+    schedule_text: str | None = None,
 ) -> tuple[dict[str, str], list[dict[str, str]]]:
-    lines = [clean(line) for line in text.splitlines() if clean(line)]
-    compact = clean(text)
+    """Parse loan attributes from detail text and events from the schedule tab."""
+    schedule_source = schedule_text if schedule_text is not None else text
+    attribute_source = text + "\n" + schedule_source
+    lines = [clean(line) for line in attribute_source.splitlines() if clean(line)]
+    compact = clean(attribute_source)
+    schedule_lines = [clean(line) for line in schedule_source.splitlines() if clean(line)]
 
     def capture(pattern: str) -> str:
         match = re.search(pattern, compact, re.I)
         return match.group(1) if match else ""
 
+    purchase_price = _capture_first(compact, (
+        r"(?:purchase\s+(?:price|amount))\s*:?\s*(\$[\d,]+\.\d{2})",
+        r"(\$[\d,]+\.\d{2})\s*(?:purchase\s+(?:price|amount))",
+    ))
+    apr = _capture_first(compact, (
+        r"([\d]+(?:\.[\d]+)?\s*%\s*(?:APR|annual percentage rate))",
+        r"(?:APR|annual percentage rate|interest rate)\s*:?\s*([\d]+(?:\.[\d]+)?\s*%)",
+    ))
+    total_payments = _capture_first(compact, (
+        r"(?:total\s+(?:of\s+)?payments|total payment amount)\s*:?\s*(\$[\d,]+\.\d{2})",
+        r"(\$[\d,]+\.\d{2})\s*(?:total\s+(?:of\s+)?payments|total payment amount)",
+    ))
+    payoff_amount = _capture_first(compact, (
+        r"(?:payoff|pay\s*off)(?:\s+(?:amount|quote|balance))?\s*:?\s*(\$[\d,]+\.\d{2})",
+        r"amount\s+to\s+pay\s*off\s*:?\s*(\$[\d,]+\.\d{2})",
+    ))
     payments_left = capture(r"(\d+)\s+payments?\s+left")
     merchant = lines[0] if lines else card.get("merchant", "")
     loan_type = next(
@@ -328,27 +386,26 @@ def parse_detail(
         "LoanID": loan_id,
         "Merchant": merchant or card.get("merchant", ""),
         "LoanType": loan_type,
-        "PurchasePrice": amount(capture(r"Purchase price\s+(\$[\d,]+\.\d{2})")),
-        "APR": capture(r"([\d.]+%\s*APR)"),
-        "TotalScheduledPayments": amount(
-            capture(r"Total of payments\s+(\$[\d,]+\.\d{2})")
-        ),
+        "PurchasePrice": amount(purchase_price),
+        "APR": apr,
+        "TotalScheduledPayments": amount(total_payments),
         "PaymentsRemaining": payments_left,
         "PaidToDate": amount(capture(r"Paid to date\s+(\$[\d,]+\.\d{2})")),
-        "RemainingBalance": amount(capture(r"Remaining\s+(\$[\d,]+\.\d{2})")),
+        "RemainingBalance": amount(capture(r"Remaining(?:\s+balance)?\s*:?[ \t]*(\$[\d,]+\.\d{2})")),
+        "PayoffAmount": amount(payoff_amount),
         "NextPaymentAmount": card.get("next_amount", ""),
         "NextPaymentDate": card.get("next_date", ""),
         "ExtractionTimestamp": extracted_at,
     }
 
     payment_rows: list[dict[str, str]] = []
-    for pos, line in enumerate(lines):
+    for pos, line in enumerate(schedule_lines):
         match = re.match(r"^(Paid|Adjustment|Processed|AutoPay):\s*(.+)$", line, re.I)
         if not match:
             continue
         payment_type, payment_date = match.group(1), match.group(2)
         payment_amount = ""
-        for candidate in lines[pos + 1:pos + 4]:
+        for candidate in schedule_lines[pos + 1:pos + 4]:
             if re.match(r"^(Paid|Adjustment|Processed|AutoPay):", candidate, re.I):
                 break
             payment_amount = amount(candidate)
@@ -385,7 +442,16 @@ def validate(state: RunState) -> dict[str, Any]:
         for row in state.loans
         if not loan_is_complete(row)
     ]
+    field_coverage = {
+        field_name: {
+            "populated": sum(bool(clean(str(row.get(field_name, "")))) for row in state.loans),
+            "missing": sum(not clean(str(row.get(field_name, ""))) for row in state.loans),
+        }
+        for field_name in LOAN_FIELDS
+        if field_name not in {"LoanID", "ExtractionTimestamp"}
+    }
     return {
+        "field_coverage": field_coverage,
         "duplicate_loan_ids": sorted({x for x in loan_ids if x and loan_ids.count(x) > 1}),
         "duplicate_payment_ids": sorted({x for x in payment_ids if x and payment_ids.count(x) > 1}),
         "missing_detail_extractions": sorted(set(state.discovered_ids) - set(loan_ids)),
@@ -401,10 +467,27 @@ def export(state: RunState, validation: dict[str, Any]) -> None:
         ("affirm_payments.csv", PAYMENT_FIELDS, state.payments),
     ]
     for filename, fields, rows in exports:
-        with (ROOT / filename).open("w", newline="", encoding="utf-8-sig") as handle:
-            writer = csv.DictWriter(handle, fieldnames=fields)
-            writer.writeheader()
-            writer.writerows(rows)
+        destination = ROOT / filename
+        temporary = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
+        try:
+            with temporary.open("w", newline="", encoding="utf-8-sig") as handle:
+                writer = csv.DictWriter(handle, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(rows)
+            os.replace(temporary, destination)
+        except PermissionError as exc:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise PermissionError(
+                f"Cannot replace {destination.name}. Close the CSV in Excel or "
+                "another application, then rerun with --resume. The existing "
+                "export was not opened for truncation."
+            ) from exc
+        finally:
+            if temporary.exists():
+                temporary.unlink(missing_ok=True)
     summary = {
         "run_id": state.run_id,
         "extraction_timestamp": stamp(),
@@ -461,6 +544,26 @@ def wait_for_matching_detail(page, loan_id: str, timeout_ms: int = 15000):
         "The visible detail panel and current URL did not identify the selected loan. "
         "Refusing to associate potentially stale detail content with this loan."
     )
+
+
+def read_detail_tabs(page, detail) -> tuple[str, str]:
+    """Read the Details and Schedule tabs only; never open payment controls."""
+    details_tab = page.locator("#details-tab")
+    schedule_tab = page.locator("#schedule-tab")
+    details_tab.wait_for(state="visible", timeout=10000)
+    details_tab.click()
+    page.wait_for_function(
+        "() => document.querySelector('#details-tab')?.getAttribute('aria-selected') === 'true'",
+        timeout=10000,
+    )
+    details_text = detail.inner_text()
+    schedule_tab.click()
+    page.wait_for_function(
+        "() => document.querySelector('#schedule-tab')?.getAttribute('aria-selected') === 'true'",
+        timeout=10000,
+    )
+    schedule_text = detail.inner_text()
+    return details_text, schedule_text
 
 
 def navigate_to_loans(page, logger: logging.Logger) -> bool:
@@ -571,7 +674,33 @@ def run_diagnostics() -> int:
             panel.wait_for(state="visible", timeout=20000)
             report["tile_count"] = len(cards)
             report["selected_tile"] = _safe_tile_structure(page, cards[0]["loan_id"])
-            report["detail_panel"] = _safe_dom_structure(page, cards[0]["loan_id"])
+            details_tab = page.locator("#details-tab")
+            schedule_tab = page.locator("#schedule-tab")
+            details_tab.click()
+            page.wait_for_function(
+                "() => document.querySelector('#details-tab')?.getAttribute('aria-selected') === 'true'",
+                timeout=10000,
+            )
+            details_text = panel.inner_text()
+            report["details_tab_label_evidence"] = field_label_evidence(details_text)
+            report["details_tab_structure"] = _safe_dom_structure(page, cards[0]["loan_id"])
+            schedule_tab.click()
+            page.wait_for_function(
+                "() => document.querySelector('#schedule-tab')?.getAttribute('aria-selected') === 'true'",
+                timeout=10000,
+            )
+            report["schedule_tab_label_evidence"] = field_label_evidence(panel.inner_text())
+            report["schedule_tab_structure"] = _safe_dom_structure(page, cards[0]["loan_id"])
+            # The page may contain more than one selected tab widget. Read the
+            # specific Schedule tab we just waited on instead of using a
+            # page-wide locator that can trigger Playwright strict-mode errors.
+            report["active_tab_after_capture"] = {
+                "id": schedule_tab.get_attribute("id"),
+                "aria_selected": schedule_tab.get_attribute("aria-selected"),
+            }
+            if report["active_tab_after_capture"]["aria_selected"] != "true":
+                raise RuntimeError("Schedule tab was not selected after capture.")
+            report["mode"] = "structure-and-field-labels-only"
             report["result"] = "panel-opened"
         except Exception as exc:
             # Error class only: exception messages can contain URLs or page data.
@@ -683,8 +812,11 @@ def run(resume: bool = False) -> int:
                 )
                 tile.scroll_into_view_if_needed()
                 tile.click()
-                detail, detail_text = wait_for_matching_detail(page, loan_id)
-                loan, payments = parse_detail(loan_id, card, detail_text, stamp())
+                detail, _initial_detail_text = wait_for_matching_detail(page, loan_id)
+                details_text, schedule_text = read_detail_tabs(page, detail)
+                loan, payments = parse_detail(
+                    loan_id, card, details_text, stamp(), schedule_text=schedule_text
+                )
                 if not loan_is_complete(loan):
                     raise RuntimeError(
                         "Detail panel did not yield required Merchant and RemainingBalance "

@@ -88,10 +88,12 @@ This launches the dedicated Chrome profile, progressively scrolls the loan
 list to its end, and opens the first discovered loan tile. The report includes
 the initially rendered tile count, unique loan count found across the traversal,
 number of scroll steps, scroll-container type, and whether a stable list end was
-reached. It also records a limited DOM structure report under `diagnostics/`.
-Structural values are allow-listed; loan-ID-shaped values are redacted. It does
-not save page text, merchant names, balances, payment details, screenshots, or
-full HTML, and it does not create or overwrite loan/payment exports. The
+reached. It also records a limited DOM structure report and an allow-listed
+field-label inventory under `diagnostics/`. Structural values are allow-listed;
+loan-ID-shaped values are redacted. Field evidence contains only field names and
+currency/percentage/numeric-presence flags—not the actual values or raw detail
+text. It does not save merchant names, balances, payment details, screenshots,
+or full HTML, and it does not create or overwrite loan/payment exports. The
 diagnostic interacts only with the read-only loan detail view; it does not open
 payment or account-setting controls.
 
@@ -100,6 +102,35 @@ a successful run if the scroll traversal cannot establish a stable end.
 
 Use `--resume` only for the checkpoint you intend to continue. To start a fresh
 run, remove the local `affirm_checkpoint.json` first.
+
+## Loan field coverage and payoff distinction
+
+The loan export includes `PayoffAmount` as a separate field. It is populated
+only when the visible detail panel explicitly labels a payoff/early-payoff
+amount. The exporter never derives it from `RemainingBalance`, because a
+displayed balance is not necessarily an early-payoff quote.
+
+The parser recognizes common label variants for purchase price, APR, total
+scheduled payments, remaining balance, and explicit payoff amounts. Actual
+coverage depends on the text Affirm exposes in the signed-in detail panel.
+`affirm_summary.json` includes populated/missing counts for each loan field.
+
+The diagnostic mode also reports an allow-listed field-label inventory.
+It records field names and whether a matching line contains a currency,
+percentage, or numeric token; it does not save merchant names, loan values,
+payment values, or raw detail text. Run it to determine whether Affirm's
+current labels differ from the parser's supported variants:
+
+```powershell
+py main.py --diagnose
+```
+
+## Safer CSV replacement
+
+CSV exports are written to temporary files first and then replaced into place.
+If Excel or another application locks an existing CSV, the exporter reports
+which file must be closed and preserves the previous export instead of opening
+it for truncation. Close both CSVs and rerun with `--resume`.
 
 ## Outputs
 
