@@ -87,6 +87,8 @@ $15.37
         self.assertEqual(result["duplicate_loan_ids"], ["SYNTHETIC-LOAN-001"])
         self.assertEqual(result["missing_detail_extractions"], ["SYNTHETIC-LOAN-003"])
         self.assertEqual(result["incomplete_loan_records"], ["SYNTHETIC-LOAN-002"])
+        self.assertEqual(result["field_coverage"]["RemainingBalance"]["populated"], 2)
+        self.assertEqual(result["field_coverage"]["RemainingBalance"]["missing"], 1)
 
     def test_affirm_detail_route_identifies_exact_selected_loan(self):
         self.assertTrue(_route_identifies_loan(
