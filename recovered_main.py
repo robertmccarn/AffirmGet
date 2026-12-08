@@ -368,29 +368,65 @@ def navigate_to_loans(page, logger: logging.Logger) -> bool:
 
 
 def _safe_dom_structure(page, loan_id: str) -> dict[str, Any]:
-    """Return DOM structure only; never return page text or raw attribute values."""
+    """Return allow-listed structural tokens, never page text or arbitrary attributes."""
     return page.locator(DETAIL_SELECTOR).evaluate(
         """(panel, selectedId) => {
+            const safe = (value) => String(value || '')
+                .replaceAll(selectedId, '<SELECTED_LOAN_ID>')
+                .replace(/[A-Z0-9]{4}-[A-Z0-9]{4}/gi, '<LOAN_ID>')
+                .slice(0, 100);
+            const structural = (node) => ({
+                tag: node.tagName.toLowerCase(),
+                id: safe(node.getAttribute('id')),
+                testid: safe(node.getAttribute('data-testid')),
+                role: safe(node.getAttribute('role')),
+                class_tokens: Array.from(node.classList || []).slice(0, 8).map(safe),
+                aria_selected: node.getAttribute('aria-selected'),
+                aria_expanded: node.getAttribute('aria-expanded'),
+                attribute_names: Array.from(node.attributes || []).map(a => a.name).sort()
+            });
             const matchingAttributes = [];
             const nodes = [];
             const visit = (node, depth) => {
-                if (!node || node.nodeType !== Node.ELEMENT_NODE || depth > 3) return;
-                const attrNames = Array.from(node.attributes || []).map(a => a.name).sort();
+                if (!node || node.nodeType !== Node.ELEMENT_NODE || depth > 4) return;
                 for (const attr of Array.from(node.attributes || [])) {
                     if (attr.value && selectedId && attr.value.includes(selectedId)) {
                         matchingAttributes.push(attr.name);
                     }
                 }
-                nodes.push({tag: node.tagName.toLowerCase(), depth, attribute_names: attrNames});
+                nodes.push({depth, ...structural(node)});
                 for (const child of Array.from(node.children || []).slice(0, 30)) visit(child, depth + 1);
             };
             visit(panel, 0);
             return {
-                panel_tag: panel.tagName.toLowerCase(),
-                panel_attribute_names: Array.from(panel.attributes || []).map(a => a.name).sort(),
+                panel: structural(panel),
                 selected_id_matches_attribute_names: Array.from(new Set(matchingAttributes)).sort(),
                 selected_id_appears_in_visible_text: (panel.innerText || '').includes(selectedId),
-                subtree: nodes.slice(0, 100)
+                subtree: nodes.slice(0, 120)
+            };
+        }""",
+        loan_id,
+    )
+
+
+def _safe_tile_structure(page, loan_id: str) -> dict[str, Any]:
+    """Capture only allow-listed structural attributes from the clicked tile."""
+    return page.locator(
+        f'button[id="loan-{loan_id}"][data-testid^="loan-tile__"]'
+    ).evaluate(
+        """(node, selectedId) => {
+            const safe = (value) => String(value || '')
+                .replaceAll(selectedId, '<SELECTED_LOAN_ID>')
+                .replace(/[A-Z0-9]{4}-[A-Z0-9]{4}/gi, '<LOAN_ID>')
+                .slice(0, 100);
+            return {
+                tag: node.tagName.toLowerCase(),
+                id: safe(node.getAttribute('id')),
+                testid: safe(node.getAttribute('data-testid')),
+                role: safe(node.getAttribute('role')),
+                aria_selected: node.getAttribute('aria-selected'),
+                aria_expanded: node.getAttribute('aria-expanded'),
+                class_tokens: Array.from(node.classList || []).slice(0, 8).map(safe)
             };
         }""",
         loan_id,
@@ -425,9 +461,7 @@ def run_diagnostics() -> int:
             panel = page.locator(DETAIL_SELECTOR)
             panel.wait_for(state="visible", timeout=20000)
             report["tile_count"] = len(cards)
-            report["tile_attribute_names"] = page.locator(
-                f'button[id="loan-{cards[0]["loan_id"]}"][data-testid^="loan-tile__"]'
-            ).evaluate("(e) => Array.from(e.attributes).map(a => a.name).sort()")
+            report["selected_tile"] = _safe_tile_structure(page, cards[0]["loan_id"])
             report["detail_panel"] = _safe_dom_structure(page, cards[0]["loan_id"])
             report["result"] = "panel-opened"
         except Exception as exc:
