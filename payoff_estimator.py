@@ -36,7 +36,7 @@ def _parse_valuation_date(value: str | None) -> date | None:
 
 
 def _parse_payment_date(value: str, valuation_date: date) -> date | None:
-    normalized = re.sub(r"\\s+", " ", (value or "").strip().replace(",", " "))
+    normalized = re.sub(r"\s+", " ", (value or "").strip().replace(",", " "))
     for fmt in ("%b %d %Y", "%B %d %Y", "%Y-%m-%d", "%m/%d/%Y"):
         try:
             parsed = datetime.strptime(normalized, fmt).date()
@@ -56,7 +56,7 @@ def _parse_payment_date(value: str, valuation_date: date) -> date | None:
 
 
 def _parse_money(value: str | None) -> Decimal | None:
-    match = re.search(r"\\$([\\d,]+(?:\\.\\d{1,2})?)", value or "")
+    match = re.search(r"\$([\d,]+(?:\.\d{1,2})?)", value or "")
     if not match:
         return None
     try:
