@@ -484,7 +484,27 @@ def validate(state: RunState) -> dict[str, Any]:
     }
 
 
+def refresh_payoff_estimates(state: RunState) -> None:
+    """Recompute estimates from persisted payment rows, including on resume."""
+    payments_by_loan: dict[str, list[dict[str, Any]]] = {}
+    for payment in state.payments:
+        payments_by_loan.setdefault(payment.get("LoanID", ""), []).append(payment)
+    for loan in state.loans:
+        estimate = estimate_payoff(
+            apr_text=loan.get("APR", ""),
+            payments=payments_by_loan.get(loan.get("LoanID", ""), []),
+            valuation_date=stamp(),
+        )
+        loan.update({
+            "EstimatedPayoffAmount": estimate["amount"],
+            "EstimatedPayoffValuationDate": estimate["valuation_date"],
+            "EstimatedPayoffMethod": estimate["method"],
+            "EstimatedPayoffConfidence": estimate["confidence"],
+        })
+
+
 def export(state: RunState, validation: dict[str, Any]) -> None:
+    refresh_payoff_estimates(state)
     exports = [
         ("affirm_loans.csv", LOAN_FIELDS, state.loans),
         ("affirm_payments.csv", PAYMENT_FIELDS, state.payments),
@@ -523,20 +543,20 @@ def export(state: RunState, validation: dict[str, Any]) -> None:
         try:
             with history_path.open("r", newline="", encoding="utf-8-sig") as handle:
                 existing_keys = {
-                    (row.get("RunID", ""), row.get("LoanID", ""))
+                    (row.get("RunID", ""), row.get("LoanID", ""), row.get("ValuationTimestamp", ""))
                     for row in csv.DictReader(handle)
                 }
         except (OSError, csv.Error):
             existing_keys = set()
     new_rows = []
     for loan in state.loans:
-        key = (state.run_id, loan.get("LoanID", ""))
+        key = (state.run_id, loan.get("LoanID", ""), loan.get("ExtractionTimestamp", ""))
         if key in existing_keys:
             continue
         new_rows.append({
             "RunID": state.run_id,
             "LoanID": loan.get("LoanID", ""),
-            "ValuationTimestamp": loan.get("ExtractionTimestamp", ""),
+            "ValuationTimestamp": stamp(),
             "EstimatedPayoffAmount": loan.get("EstimatedPayoffAmount", ""),
             "EstimatedPayoffValuationDate": loan.get("EstimatedPayoffValuationDate", ""),
             "EstimatedPayoffMethod": loan.get("EstimatedPayoffMethod", ""),
