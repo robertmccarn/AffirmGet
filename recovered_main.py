@@ -23,6 +23,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from playwright.sync_api import sync_playwright
+from payoff_estimator import estimate_payoff
 
 ROOT = Path(__file__).resolve().parent
 AFFIRM_URL = "https://www.affirm.com/u/loans"
@@ -45,7 +46,10 @@ DIAGNOSTICS_DIR = ROOT / "diagnostics"
 LOAN_FIELDS = [
     "LoanID", "Merchant", "LoanType", "PurchasePrice", "APR",
     "TotalScheduledPayments", "PaymentsRemaining", "PaidToDate",
-    "RemainingBalance", "PayoffAmount", "NextPaymentAmount", "NextPaymentDate",
+    "RemainingBalance", "PayoffAmount", "PayoffQuoteTimestamp",
+    "OutstandingPrincipal", "AccruedInterest", "PayoffAdjustments",
+    "EstimatedPayoffAmount", "EstimatedPayoffDate", "EstimatedPayoffMethod",
+    "EstimatedPayoffConfidence", "NextPaymentAmount", "NextPaymentDate",
     "ExtractionTimestamp",
 ]
 PAYMENT_FIELDS = [
@@ -393,6 +397,14 @@ def parse_detail(
         "PaidToDate": amount(capture(r"Paid to date\s+(\$[\d,]+\.\d{2})")),
         "RemainingBalance": amount(capture(r"Remaining(?:\s+balance)?\s*:?[ \t]*(\$[\d,]+\.\d{2})")),
         "PayoffAmount": amount(payoff_amount),
+        "PayoffQuoteTimestamp": extracted_at if payoff_amount else "",
+        "OutstandingPrincipal": "",
+        "AccruedInterest": "",
+        "PayoffAdjustments": "",
+        "EstimatedPayoffAmount": "",
+        "EstimatedPayoffDate": "",
+        "EstimatedPayoffMethod": "",
+        "EstimatedPayoffConfidence": "",
         "NextPaymentAmount": card.get("next_amount", ""),
         "NextPaymentDate": card.get("next_date", ""),
         "ExtractionTimestamp": extracted_at,
@@ -422,6 +434,17 @@ def parse_detail(
             "PaymentType": payment_type,
             "ExtractionTimestamp": extracted_at,
         })
+    estimate = estimate_payoff(
+        apr_text=loan["APR"],
+        payments=payment_rows,
+        valuation_date=extracted_at,
+    )
+    loan.update({
+        "EstimatedPayoffAmount": estimate["amount"],
+        "EstimatedPayoffDate": estimate["valuation_date"],
+        "EstimatedPayoffMethod": estimate["method"],
+        "EstimatedPayoffConfidence": estimate["confidence"],
+    })
     return loan, payment_rows
 
 
@@ -488,6 +511,46 @@ def export(state: RunState, validation: dict[str, Any]) -> None:
         finally:
             if temporary.exists():
                 temporary.unlink(missing_ok=True)
+    # Append-only estimate history: never replace earlier valuation snapshots.
+    history_path = ROOT / "affirm_payoff_estimates.csv"
+    history_fields = [
+        "RunID", "LoanID", "ValuationTimestamp", "EstimatedPayoffAmount",
+        "EstimatedPayoffDate", "EstimatedPayoffMethod",
+        "EstimatedPayoffConfidence", "APR", "ScheduledRemainingBalance",
+    ]
+    existing_keys = set()
+    if history_path.exists():
+        try:
+            with history_path.open("r", newline="", encoding="utf-8-sig") as handle:
+                existing_keys = {
+                    (row.get("RunID", ""), row.get("LoanID", ""))
+                    for row in csv.DictReader(handle)
+                }
+        except (OSError, csv.Error):
+            existing_keys = set()
+    new_rows = []
+    for loan in state.loans:
+        key = (state.run_id, loan.get("LoanID", ""))
+        if key in existing_keys:
+            continue
+        new_rows.append({
+            "RunID": state.run_id,
+            "LoanID": loan.get("LoanID", ""),
+            "ValuationTimestamp": loan.get("ExtractionTimestamp", ""),
+            "EstimatedPayoffAmount": loan.get("EstimatedPayoffAmount", ""),
+            "EstimatedPayoffDate": loan.get("EstimatedPayoffDate", ""),
+            "EstimatedPayoffMethod": loan.get("EstimatedPayoffMethod", ""),
+            "EstimatedPayoffConfidence": loan.get("EstimatedPayoffConfidence", ""),
+            "APR": loan.get("APR", ""),
+            "ScheduledRemainingBalance": loan.get("RemainingBalance", ""),
+        })
+    if new_rows:
+        with history_path.open("a", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.DictWriter(handle, fieldnames=history_fields)
+            if history_path.stat().st_size == 0:
+                writer.writeheader()
+            writer.writerows(new_rows)
+
     summary = {
         "run_id": state.run_id,
         "extraction_timestamp": stamp(),
