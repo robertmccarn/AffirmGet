@@ -383,6 +383,26 @@ def parse_detail(
         r"(?:payoff|pay\s*off)(?:\s+(?:amount|quote|balance))?\s*:?\s*(\$[\d,]+\.\d{2})",
         r"amount\s+to\s+pay\s*off\s*:?\s*(\$[\d,]+\.\d{2})",
     ))
+    principal = _capture_first(compact, (
+        r"(?:outstanding|remaining)\s+principal(?:\s+balance)?\s*:?\s*(\$[\d,]+\.\d{2})",
+        r"principal\s+balance\s*:?\s*(\$[\d,]+\.\d{2})",
+    ))
+    accrued_interest = _capture_first(compact, (
+        r"accrued\s+interest\s*:?\s*(\$[\d,]+\.\d{2})",
+    ))
+    payoff_fees = _capture_first(compact, (
+        r"(?:payoff|pay\s*off)\s+fees?\s*:?\s*(\$[\d,]+\.\d{2})",
+    ))
+    partial_treatment = _capture_first(compact, (
+        r"(?:additional|extra|partial)\s+payments?\s+(?:will|would|only)?\s*([^.!?]{5,120})",
+        r"(?:payment|installment)\s+recalculation\s*:?\s*([^.!?]{5,120})",
+    ))
+    minimum_recalculation = _capture_first(compact, (
+        r"(?:minimum|monthly)\s+payment\s+(?:will\s+)?(?:be\s+)?recalculated\s*:?\s*([^.!?]{3,120})",
+    ))
+    loan_status = _capture_first(compact, (
+        r"(?:loan\s+)?status\s*:?\s*(Active|Processing|Paid|Completed|Past due|Delinquent|Pending)",
+    ))
     payments_left = capture(r"(\d+)\s+payments?\s+left")
     merchant = lines[0] if lines else card.get("merchant", "")
     loan_type = next(
