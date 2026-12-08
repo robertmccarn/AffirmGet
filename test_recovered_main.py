@@ -139,7 +139,7 @@ $15.37
             def locator(self, selector):
                 return FakeDetail()
 
-        with self.assertRaisesRegex(RuntimeError, "did not expose the selected loan ID"):
+        with self.assertRaisesRegex(RuntimeError, "did not identify the selected loan"):
             wait_for_matching_detail(FakePage(), "SYNTHETIC-LOAN-001", timeout_ms=25)
 
 
