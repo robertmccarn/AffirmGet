@@ -538,20 +538,21 @@ def export(state: RunState, validation: dict[str, Any]) -> None:
         "EstimatedPayoffValuationDate", "EstimatedPayoffMethod",
         "EstimatedPayoffConfidence", "APR", "ScheduledRemainingBalance",
     ]
-    existing_keys = set()
+    existing_estimates = set()
     if history_path.exists():
         try:
             with history_path.open("r", newline="", encoding="utf-8-sig") as handle:
-                existing_keys = {
-                    (row.get("RunID", ""), row.get("LoanID", ""), row.get("ValuationTimestamp", ""))
+                existing_estimates = {
+                    (row.get("RunID", ""), row.get("LoanID", ""))
                     for row in csv.DictReader(handle)
+                    if row.get("EstimatedPayoffAmount", "")
                 }
         except (OSError, csv.Error):
-            existing_keys = set()
+            existing_estimates = set()
     new_rows = []
     for loan in state.loans:
-        key = (state.run_id, loan.get("LoanID", ""), loan.get("ExtractionTimestamp", ""))
-        if key in existing_keys:
+        key = (state.run_id, loan.get("LoanID", ""))
+        if key in existing_estimates:
             continue
         new_rows.append({
             "RunID": state.run_id,
