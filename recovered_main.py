@@ -557,7 +557,7 @@ def export(state: RunState, validation: dict[str, Any]) -> None:
         finally:
             if temporary.exists():
                 temporary.unlink(missing_ok=True)
-    history = [row for row in state.payments if row.get("PaymentType", "").lower() in {"paid", "adjustment"}]
+    history = [row for row in state.payments if row.get("PaymentType", "").lower() in {"paid", "adjustment", "processed"}]
     scheduled = [row for row in state.payments if row.get("PaymentType", "").lower() == "autopay"]
     for filename, rows in (("affirm_payment_history.csv", history), ("affirm_scheduled_payments.csv", scheduled)):
         destination = ROOT / filename
