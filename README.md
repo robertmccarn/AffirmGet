@@ -67,6 +67,14 @@ Resume a partially completed run:
 py main.py --resume
 ```
 
+## Loan detail identity
+
+Affirm's current loan detail page uses a URL of the form
+`/u/loans/{loan_id}`. The exporter now accepts an exact match of the final
+two URL path segments (`loans` and the selected loan ID) as identity evidence,
+in addition to the existing detail-panel metadata/text checks. It does not
+accept a partial ID match or a different route.
+
 ## Live-page diagnostics
 
 If the detail-panel identity check fails, do not disable it. Run the
