@@ -325,19 +325,22 @@ def field_label_evidence(text: str) -> list[dict[str, Any]]:
         "RemainingBalance": r"remaining(?:\s+balance)?",
         "PayoffAmount": r"(?:payoff|pay\s*off)(?:\s+(?:amount|quote|balance))?|amount\s+to\s+pay\s*off",
     }
+    lines = [clean(part) for part in text.splitlines()]
     evidence = []
-    for line in (clean(part) for part in text.splitlines()):
+    for index, line in enumerate(lines):
         if not line:
             continue
         for field_name, label_pattern in labels.items():
-            if re.search(label_pattern, line, re.I):
-                evidence.append({
-                    "field": field_name,
-                    "has_currency_token": bool(re.search(r"-?\$[\d,]+(?:\.\d{2})?", line)),
-                    "has_percent_token": bool(re.search(r"\d+(?:\.\d+)?\s*%", line)),
-                    "has_numeric_token": bool(re.search(r"\d", line)),
-                })
-                break
+            if not re.search(label_pattern, line, re.I):
+                continue
+            # Values may be rendered on the line immediately following a label.
+            nearby = " ".join(lines[index:index + 2])
+            evidence.append({
+                "field": field_name,
+                "has_currency_token": bool(re.search(r"-?\$[\d,]+(?:\.\d{2})?", nearby)),
+                "has_percent_token": bool(re.search(r"\d+(?:\.\d+)?\s*%", nearby)),
+                "has_numeric_token": bool(re.search(r"\d", nearby)),
+            })
     return evidence
 
 
@@ -680,14 +683,17 @@ def run_diagnostics() -> int:
             )
             details_text = panel.inner_text()
             report["details_tab_label_evidence"] = field_label_evidence(details_text)
-            report["detail_panel"] = _safe_dom_structure(page, cards[0]["loan_id"])
+            report["details_tab_structure"] = _safe_dom_structure(page, cards[0]["loan_id"])
             schedule_tab.click()
             page.wait_for_function(
                 "() => document.querySelector('#schedule-tab')?.getAttribute('aria-selected') === 'true'",
                 timeout=10000,
             )
             report["schedule_tab_label_evidence"] = field_label_evidence(panel.inner_text())
-            report["active_tab_after_capture"] = "Schedule"
+            report["schedule_tab_structure"] = _safe_dom_structure(page, cards[0]["loan_id"])
+            report["active_tab_after_capture"] = page.locator(
+                '[role="tab"][aria-selected="true"]'
+            ).get_attribute("id")
             report["mode"] = "structure-and-field-labels-only"
             report["result"] = "panel-opened"
         except Exception as exc:
