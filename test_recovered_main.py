@@ -359,7 +359,7 @@ class PayoffEstimatorTests(unittest.TestCase):
         self.assertEqual(loan["PayoffAmount"], "")
         self.assertEqual(loan["PayoffQuoteTimestamp"], "")
         self.assertTrue(loan["EstimatedPayoffAmount"])
-        self.assertEqual(loan["EstimatedPayoffDate"], "2026-12-08")
+        self.assertEqual(loan["EstimatedPayoffValuationDate"], "2026-12-08")
         self.assertEqual(loan["EstimatedPayoffConfidence"], "indicative")
         self.assertEqual(loan["OutstandingPrincipal"], "")
         self.assertEqual(loan["AccruedInterest"], "")
