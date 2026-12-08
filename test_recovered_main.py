@@ -7,6 +7,7 @@ from recovered_main import (
     validate,
     wait_for_matching_detail,
     _route_identifies_loan,
+    discover_cards,
 )
 
 
@@ -123,6 +124,89 @@ $15.37
         )
         self.assertEqual(text, "Details for selected loan")
         self.assertIsNotNone(detail)
+
+    def test_discovery_counts_unique_tiles_after_full_list_traversal(self):
+        class FakeCard:
+            def __init__(self, loan_id, merchant):
+                self.loan_id = loan_id
+                self.merchant = merchant
+
+            def is_visible(self):
+                return True
+
+            def get_attribute(self, name):
+                return f"loan-{self.loan_id}" if name == "id" else ""
+
+            def inner_text(self):
+                return f"{self.merchant}\\nAffirm Virtual Card\\n$10.00 due · Dec 9"
+
+        class FakeCards:
+            def __init__(self):
+                self.items = [
+                    FakeCard("AAAA-1111", "Merchant A"),
+                    FakeCard("BBBB-2222", "Merchant B"),
+                ]
+
+            def count(self):
+                return len(self.items)
+
+            def nth(self, index):
+                return self.items[index]
+
+        class FakePage:
+            def __init__(self):
+                self.cards = FakeCards()
+
+            def locator(self, selector):
+                return self.cards
+
+            def evaluate(self, script, args):
+                return {"kind": "nested", "at_end": True, "top": 100, "height": 100, "client": 100}
+
+            def wait_for_timeout(self, milliseconds):
+                pass
+
+        report = {}
+        cards = discover_cards(FakePage(), report=report, max_scroll_steps=5)
+        self.assertEqual([card["loan_id"] for card in cards], ["AAAA-1111", "BBBB-2222"])
+        self.assertEqual(report["initial_dom_tile_count"], 2)
+        self.assertEqual(report["unique_loan_count"], 2)
+        self.assertTrue(report["discovery_complete"])
+        self.assertTrue(report["reached_list_end"])
+
+    def test_discovery_refuses_to_claim_complete_when_scroll_limit_hit(self):
+        class FakeCard:
+            def is_visible(self):
+                return True
+
+            def get_attribute(self, name):
+                return "loan-AAAA-1111" if name == "id" else ""
+
+            def inner_text(self):
+                return "Merchant A\\nAffirm Virtual Card"
+
+        class FakeCards:
+            def count(self):
+                return 1
+
+            def nth(self, index):
+                return FakeCard()
+
+        class FakePage:
+            def locator(self, selector):
+                return FakeCards()
+
+            def evaluate(self, script, args):
+                return {"kind": "nested", "at_end": False, "top": 50, "height": 500, "client": 100}
+
+            def wait_for_timeout(self, milliseconds):
+                pass
+
+        report = {}
+        with self.assertRaisesRegex(RuntimeError, "did not reach a stable end"):
+            discover_cards(FakePage(), report=report, max_scroll_steps=2)
+        self.assertFalse(report["discovery_complete"])
+        self.assertEqual(report["unique_loan_count"], 1)
 
     def test_detail_identity_mismatch_is_rejected(self):
         class FakeDetail:
