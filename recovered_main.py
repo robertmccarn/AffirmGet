@@ -347,7 +347,7 @@ def parse_detail(
 ) -> tuple[dict[str, str], list[dict[str, str]]]:
     """Parse loan attributes from detail text and events from the schedule tab."""
     schedule_source = schedule_text if schedule_text is not None else text
-    attribute_source = text + "\\n" + schedule_source
+    attribute_source = text + "\n" + schedule_source
     lines = [clean(line) for line in attribute_source.splitlines() if clean(line)]
     compact = clean(attribute_source)
     schedule_lines = [clean(line) for line in schedule_source.splitlines() if clean(line)]
@@ -396,13 +396,13 @@ def parse_detail(
     }
 
     payment_rows: list[dict[str, str]] = []
-    for pos, line in enumerate(lines):
+    for pos, line in enumerate(schedule_lines):
         match = re.match(r"^(Paid|Adjustment|Processed|AutoPay):\s*(.+)$", line, re.I)
         if not match:
             continue
         payment_type, payment_date = match.group(1), match.group(2)
         payment_amount = ""
-        for candidate in lines[pos + 1:pos + 4]:
+        for candidate in schedule_lines[pos + 1:pos + 4]:
             if re.match(r"^(Paid|Adjustment|Processed|AutoPay):", candidate, re.I):
                 break
             payment_amount = amount(candidate)
