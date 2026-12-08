@@ -106,14 +106,34 @@ run, remove the local `affirm_checkpoint.json` first.
 ## Loan field coverage and payoff distinction
 
 The loan export includes `PayoffAmount` as a separate field. It is populated
-only when the visible detail panel explicitly labels a payoff/early-payoff
-amount. The exporter never derives it from `RemainingBalance`, because a
-displayed balance is not necessarily an early-payoff quote.
+only when the visible Details or Schedule text explicitly labels a payoff
+amount. The exporter never derives it from `RemainingBalance`, because the
+scheduled installment balance is not necessarily an early-payoff quote.
 
-The parser recognizes common label variants for purchase price, APR, total
-scheduled payments, remaining balance, and explicit payoff amounts. Actual
-coverage depends on the text Affirm exposes in the signed-in detail panel.
-`affirm_summary.json` includes populated/missing counts for each loan field.
+The loan inventory also includes optional, explicitly labeled fields for
+outstanding principal, accrued interest, payoff fees, loan status, and any
+visible partial-payment/minimum-payment recalculation language. Unavailable
+fields remain blank. The quote observation status is `captured` or
+`not_exposed`.
+
+Each run appends one row per loan to `affirm_payoff_quotes.csv`. This file is
+append-only and records `LoanID`, run ID, quote amount (blank when unavailable),
+quote retrieval timestamp, quote status, principal, accrued interest, and fees.
+It does not overwrite prior quote observations. The current loan CSV continues
+to represent the latest extracted inventory.
+
+The existing combined `affirm_payments.csv` remains available. Two additional
+views are exported: `affirm_payment_history.csv` (Paid, Adjustment, and
+Processed events) and `affirm_scheduled_payments.csv` (AutoPay events). The
+combined file remains the reconciliation source of record; payment IDs and
+LoanID associations are preserved.
+
+The scraper does not click payoff, payment, AutoPay, or account-setting
+controls. It only captures payoff details if Affirm exposes them in the
+already-open read-only Details or Schedule content. It will not enter a
+transaction flow to request a quote. Actual coverage depends on the text
+Affirm exposes in the signed-in detail panel. `affirm_summary.json` includes
+populated/missing counts for each loan field.
 
 The diagnostic mode also reports an allow-listed field-label inventory.
 It records field names and whether a matching line contains a currency,
@@ -136,6 +156,9 @@ it for truncation. Close both CSVs and rerun with `--resume`.
 
 - `affirm_loans.csv`
 - `affirm_payments.csv`
+- `affirm_payment_history.csv`
+- `affirm_scheduled_payments.csv`
+- `affirm_payoff_quotes.csv` (append-only quote observations)
 - `affirm_summary.json`
 - `affirm_checkpoint.json`
 - `affirm_run.log`
