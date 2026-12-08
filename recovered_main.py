@@ -346,12 +346,11 @@ def parse_detail(
     schedule_text: str | None = None,
 ) -> tuple[dict[str, str], list[dict[str, str]]]:
     """Parse loan attributes from detail text and events from the schedule tab."""
-    lines = [clean(line) for line in text.splitlines() if clean(line)]
-    compact = clean(text)
-    schedule_lines = [
-        clean(line) for line in (schedule_text if schedule_text is not None else text).splitlines()
-        if clean(line)
-    ]
+    schedule_source = schedule_text if schedule_text is not None else text
+    attribute_source = text + "\\n" + schedule_source
+    lines = [clean(line) for line in attribute_source.splitlines() if clean(line)]
+    compact = clean(attribute_source)
+    schedule_lines = [clean(line) for line in schedule_source.splitlines() if clean(line)]
 
     def capture(pattern: str) -> str:
         match = re.search(pattern, compact, re.I)
@@ -673,14 +672,22 @@ def run_diagnostics() -> int:
             report["tile_count"] = len(cards)
             report["selected_tile"] = _safe_tile_structure(page, cards[0]["loan_id"])
             details_tab = page.locator("#details-tab")
+            schedule_tab = page.locator("#schedule-tab")
             details_tab.click()
             page.wait_for_function(
                 "() => document.querySelector('#details-tab')?.getAttribute('aria-selected') === 'true'",
                 timeout=10000,
             )
-            report["active_tab"] = "Details"
+            details_text = panel.inner_text()
+            report["details_tab_label_evidence"] = field_label_evidence(details_text)
             report["detail_panel"] = _safe_dom_structure(page, cards[0]["loan_id"])
-            report["field_label_evidence"] = field_label_evidence(panel.inner_text())
+            schedule_tab.click()
+            page.wait_for_function(
+                "() => document.querySelector('#schedule-tab')?.getAttribute('aria-selected') === 'true'",
+                timeout=10000,
+            )
+            report["schedule_tab_label_evidence"] = field_label_evidence(panel.inner_text())
+            report["active_tab_after_capture"] = "Schedule"
             report["mode"] = "structure-and-field-labels-only"
             report["result"] = "panel-opened"
         except Exception as exc:
