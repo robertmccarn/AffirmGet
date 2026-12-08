@@ -940,6 +940,7 @@ def run(resume: bool = False) -> int:
                     save_state(checkpoint, state)
                     break
 
+        refresh_payoff_estimates(state)
         validation = validate(state)
         export(state, validation)
         save_state(checkpoint, state)
