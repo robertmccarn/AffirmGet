@@ -348,9 +348,7 @@ def _route_identifies_loan(url: str, loan_id: str) -> bool:
         ]
     except ValueError:
         return False
-    return len(segments) >= 3 and segments[-3:-1] == ["loans", loan_id] or (
-        len(segments) >= 1 and segments[-1] == loan_id
-    )
+    return len(segments) >= 2 and segments[-2:] == ["loans", loan_id]
 
 
 def wait_for_matching_detail(page, loan_id: str, timeout_ms: int = 15000):
