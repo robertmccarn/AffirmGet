@@ -269,7 +269,7 @@ Remaining $140.50
     def test_field_label_evidence_excludes_sensitive_values(self):
         from recovered_main import field_label_evidence
         evidence = field_label_evidence(
-            "Merchant Example Shop\nPurchase price $351.48\nAPR 29.99%\\n"
+            "Merchant Example Shop\nPurchase price $351.48\nAPR 29.99%\n"
             "Remaining $140.50\nPayoff amount $138.72"
         )
         fields = {item["field"] for item in evidence}
