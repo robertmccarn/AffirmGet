@@ -510,6 +510,12 @@ def run(resume: bool = False) -> int:
                 row for row in state.loans
                 if row.get("LoanID") not in incomplete_ids
             ]
+            # Discard associated checkpoint payments too; otherwise a retry
+            # can append duplicate or stale events for the same loan.
+            state.payments = [
+                row for row in state.payments
+                if row.get("LoanID") not in incomplete_ids
+            ]
             state.warnings.append(
                 "Removed incomplete checkpoint loan rows for retry: "
                 + ", ".join(sorted(incomplete_ids))
@@ -517,6 +523,12 @@ def run(resume: bool = False) -> int:
         completed = set(complete_by_id)
 
         for number, card in enumerate(cards, 1):
+            if page.is_closed():
+                state.warnings.append(
+                    "Browser page closed unexpectedly; stopped without attempting "
+                    "further loan interactions."
+                )
+                break
             loan_id = card["loan_id"]
             if loan_id in completed:
                 continue
@@ -535,6 +547,10 @@ def run(resume: bool = False) -> int:
                     )
                 state.loans.append(loan)
                 state.payments.extend(payments)
+                state.failures = [
+                    failure for failure in state.failures
+                    if failure.get("loan_id") != loan_id
+                ]
                 completed.add(loan_id)
                 logger.info(
                     "[%s/%s] Extracted loan %s (%s events)",
@@ -548,6 +564,13 @@ def run(resume: bool = False) -> int:
                 logger.exception("Failed to extract loan %s.", loan_id)
             finally:
                 save_state(checkpoint, state)
+                if page.is_closed():
+                    state.warnings.append(
+                        "Browser page closed unexpectedly; stopped before returning "
+                        "to the loan list."
+                    )
+                    save_state(checkpoint, state)
+                    break
                 if not navigate_to_loans(page, logger):
                     state.warnings.append(
                         "Could not return to the loan list after processing "
