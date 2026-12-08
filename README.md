@@ -78,10 +78,11 @@ py main.py --diagnose
 
 This launches the dedicated Chrome profile, opens the first visible loan tile,
 and records a limited DOM structure report under `diagnostics/`. It records
-element/tag names, attribute *names*, and boolean identity-match evidence only.
-It does not save page text, merchant names, loan IDs, balances, payment details,
-screenshots, or full HTML, and it does not create or overwrite loan/payment
-exports. The diagnostic still interacts only with the read-only loan detail
+element/tag names, allow-listed structural attributes (element IDs, test IDs,
+roles, and class tokens), and boolean identity-match evidence. Loan-ID-shaped
+values are redacted. It does not save page text, merchant names, balances,
+payment details, screenshots, or full HTML, and it does not create or overwrite
+loan/payment exports. The diagnostic still interacts only with the read-only loan detail
 view; it does not open payment or account-setting controls.
 
 Use `--resume` only for the checkpoint you intend to continue. To start a fresh
